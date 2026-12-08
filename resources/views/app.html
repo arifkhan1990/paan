@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="description" content="The Primeasia Alumni Network connects graduates worldwide through community, mentorship, programmes, and association governance.">
+        <meta name="application-name" content="PAAN">
+        <meta name="color-scheme" content="light dark">
+        <title>PAAN · Primeasia Alumni Network</title>
+        <link rel="icon" href="/favicon.ico" sizes="any">
+        <link rel="icon" type="image/png" href="/favicon.png" sizes="64x64">
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+        <meta name="theme-color" content="#0b2545">
+        <meta property="og:type" content="website">
+        <meta property="og:site_name" content="Primeasia Alumni Network">
+        <meta property="og:title" content="PAAN · Primeasia Alumni Network">
+        <meta property="og:description" content="The Primeasia Alumni Network connects graduates worldwide through community, mentorship, programmes, and association governance.">
+        <meta property="og:image" content="/media/brand/paan-lockup.png">
+        <meta name="twitter:card" content="summary_large_image">
+        <link rel="preconnect" href="https://fonts.bunny.net">
+        <link rel="stylesheet" href="https://fonts.bunny.net/css?instrument-sans:400,500,600,700|instrument-serif:400,400i">
+        <script>
+            (function () {
+                try {
+                    var stored = localStorage.getItem('paan-theme');
+                    var dark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+                    if (dark) document.documentElement.classList.add('dark');
+                } catch (error) {
+                    /* Theme preference is optional; fall back to the system default. */
+                }
+            })();
+        </script>
+        {{viteReactRefresh}}
+        {{vite "resources/js/app.tsx" (print "resources/js/pages/" .Component ".tsx")}}
+        {{.Head}}
+    </head>
+    <body class="min-h-screen antialiased">
+        {{.Body}}
+    </body>
+</html>

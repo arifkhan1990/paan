@@ -1,0 +1,20 @@
+{{template "mail::layout" .}}
+
+{{define "content"}}
+<h1>You're confirmed</h1>
+<p>Hi {{.MemberName}},</p>
+<p>A place opened up, and you've been moved off the waitlist for <strong>{{.EventTitle}}</strong>.</p>
+
+{{template "mail::panel" (render "event" .)}}
+
+<p>Your registration QR code is on your member dashboard. Present it at the door to check in.</p>
+
+{{template "mail::button" (dict
+    "Label" "View the event"
+    "URL" (printf "%s/events/%s" (url "/events") .EventSlug)
+)}}
+{{end}}
+
+{{define "event"}}
+<strong>{{.EventWhen}}</strong>{{if .EventVenue}}<br>{{.EventVenue}}{{end}}
+{{end}}

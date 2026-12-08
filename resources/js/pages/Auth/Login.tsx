@@ -1,0 +1,185 @@
+import { useForm } from '@inertiajs/react';
+import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Sparkles } from 'lucide-react';
+import { useState } from 'react';
+
+import Brand from '../../components/Brand';
+import Button from '../../components/ui/Button';
+import { Field, Input } from '../../components/ui/Input';
+import ThemeToggle from '../../components/ThemeToggle';
+
+export default function Login() {
+    const { data, setData, post, processing, errors } = useForm({
+        email: '',
+        password: '',
+        remember: false,
+        mfa_code: '',
+    });
+    const [showPassword, setShowPassword] = useState(false);
+
+    function submit(event: React.FormEvent) {
+        event.preventDefault();
+        post('/login');
+    }
+
+    return (
+        <div className="grid min-h-screen bg-background lg:grid-cols-[1.05fr_1fr]">
+            {/* Brand panel */}
+            <aside className="relative hidden overflow-hidden bg-sidebar p-12 lg:flex lg:flex-col lg:justify-between">
+                <div
+                    className="pointer-events-none absolute inset-0 opacity-30 [background-image:radial-gradient(circle_at_15%_10%,rgba(52,211,153,0.45),transparent_40%),radial-gradient(circle_at_85%_85%,rgba(16,185,129,0.25),transparent_45%)]"
+                    aria-hidden
+                />
+                <div className="relative">
+                    <Brand inverted />
+                </div>
+
+                <div className="relative max-w-md">
+                    <p className="font-display text-3xl leading-snug text-white sm:text-4xl">
+                        “The alumni network turned my degree into a career-long professional family.”
+                    </p>
+                    <div className="mt-6 flex items-center gap-3">
+                        <span className="grid size-10 place-items-center rounded-full bg-white/10 text-sm font-semibold text-white ring-1 ring-white/15">
+                            AR
+                        </span>
+                        <div>
+                            <p className="text-sm font-medium text-white">Alumna, CSE 2016</p>
+                            <p className="text-xs text-white/60">Software engineer · Toronto chapter</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div className="relative grid max-w-md grid-cols-3 gap-4 border-t border-white/10 pt-6">
+                    {[
+                        { value: '100%', label: 'Verified members' },
+                        { value: '24/7', label: 'Directory access' },
+                        { value: 'Free', label: 'Lifetime account' },
+                    ].map((stat) => (
+                        <div key={stat.label}>
+                            <p className="text-xl font-semibold text-white">{stat.value}</p>
+                            <p className="mt-0.5 text-[11px] text-white/60">{stat.label}</p>
+                        </div>
+                    ))}
+                </div>
+            </aside>
+
+            {/* Form panel */}
+            <main className="flex flex-col">
+                <div className="flex h-16 items-center justify-between px-5 sm:px-8 lg:px-12">
+                    <div className="lg:hidden">
+                        <Brand />
+                    </div>
+                    <div className="hidden text-xs text-muted-foreground lg:block">Member portal · Secure sign-in</div>
+                    <ThemeToggle />
+                </div>
+
+                <div className="flex flex-1 items-center justify-center px-5 py-10 sm:px-8 lg:px-12">
+                    <div className="w-full max-w-sm">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-primary-muted px-3 py-1 text-xs font-medium text-primary">
+                            <ShieldCheck className="size-3.5" /> Verified alumni only
+                        </span>
+
+                        <h1 className="mt-5 text-3xl font-semibold tracking-tight">Welcome back</h1>
+                        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                            Sign in with the email address linked to your verified membership.
+                        </p>
+
+                        <form className="mt-8 space-y-5" onSubmit={submit} noValidate>
+                            <Field label="Email address" htmlFor="email" error={errors.email}>
+                                <div className="relative">
+                                    <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                    <Input
+                                        id="email"
+                                        type="email"
+                                        value={data.email}
+                                        onChange={(event) => setData('email', event.target.value)}
+                                        className="pl-9"
+                                        autoComplete="email"
+                                        placeholder="you@example.com"
+                                        autoFocus
+                                        required
+                                    />
+                                </div>
+                            </Field>
+
+                            <Field label="Password" htmlFor="password" error={errors.password}>
+                                <div className="relative">
+                                    <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                    <Input
+                                        id="password"
+                                        type={showPassword ? 'text' : 'password'}
+                                        value={data.password}
+                                        onChange={(event) => setData('password', event.target.value)}
+                                        className="px-9"
+                                        autoComplete="current-password"
+                                        required
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowPassword((value) => !value)}
+                                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                        className="absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                        {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                                    </button>
+                                </div>
+                            </Field>
+
+                            <Field
+                                label="Authentication code"
+                                htmlFor="mfa_code"
+                                error={errors.mfa_code}
+                                hint="Only if 2FA is enabled"
+                            >
+                                <Input
+                                    id="mfa_code"
+                                    inputMode="numeric"
+                                    value={data.mfa_code}
+                                    onChange={(event) =>
+                                        setData('mfa_code', event.target.value.replace(/\D/g, '').slice(0, 6))
+                                    }
+                                    autoComplete="one-time-code"
+                                    placeholder="123 456"
+                                    className="tracking-[0.2em] tabular-nums"
+                                />
+                            </Field>
+
+                            <div className="flex items-center justify-between gap-3">
+                                <label className="flex items-center gap-2 text-sm text-muted-foreground select-none">
+                                    <input
+                                        type="checkbox"
+                                        checked={data.remember}
+                                        onChange={(event) => setData('remember', event.target.checked)}
+                                        className="size-4 rounded border-input accent-[var(--primary)]"
+                                    />
+                                    Keep me signed in
+                                </label>
+                                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                                    <Sparkles className="size-3.5" /> Session protected
+                                </span>
+                            </div>
+
+                            <Button type="submit" size="lg" disabled={processing} className="w-full">
+                                {processing ? 'Signing in…' : 'Sign in'}
+                                {!processing && <ArrowRight />}
+                            </Button>
+                        </form>
+
+                        <p className="mt-8 border-t border-border pt-6 text-sm leading-relaxed text-muted-foreground">
+                            New to PAAN?{' '}
+                            <a href="/register" className="font-medium text-foreground hover:text-primary">
+                                Create an account
+                            </a>{' '}
+                            to start membership verification.
+                        </p>
+
+                        <p className="mt-6 text-center text-xs text-muted-foreground">
+                            <a href="/" className="font-medium text-foreground hover:text-primary">
+                                ← Back to the public site
+                            </a>
+                        </p>
+                    </div>
+                </div>
+            </main>
+        </div>
+    );
+}

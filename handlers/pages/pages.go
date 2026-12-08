@@ -6,6 +6,7 @@ package pages
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.laravel.com/auth"
@@ -22,6 +23,7 @@ import (
 	"app/handlers/directory"
 	"app/models"
 	"app/policies"
+	"app/support"
 )
 
 func Home(r *web.Request) *web.Response {
@@ -110,9 +112,23 @@ func Login(r *web.Request) *web.Response {
 		return web.Fail(&web.Error{Status: http.StatusForbidden, Err: errors.New("This account has been suspended.")})
 	}
 
+	// Roles that mandate MFA cannot slip through the browser login without it.
+	// The signed challenge is rendered back into the sign-in page so the UI can
+	// complete the second factor without ever receiving a session from a
+	// password alone.
+	if user.MfaEnabledAt == nil {
+		required, err := policies.HoldsAnyRole(r.Context(), user.ID, policies.MfaRequiredRoles...)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if required {
+			return renderMfaChallenge(r, form.Email, user.ID, true)
+		}
+	}
+
 	if user.MfaEnabledAt != nil {
-		if form.MfaCode == "" {
-			return web.Fail(&web.Error{Status: http.StatusUnprocessableEntity, Err: errors.New("Enter your authentication code.")})
+		if strings.TrimSpace(form.MfaCode) == "" {
+			return renderMfaChallenge(r, form.Email, user.ID, false)
 		}
 		valid, err := account.VerifyMfa(r, user, form.MfaCode)
 		if err != nil {
@@ -128,6 +144,25 @@ func Login(r *web.Request) *web.Response {
 	}
 
 	return web.Redirect("/dashboard")
+}
+
+// renderMfaChallenge returns the sign-in page with a signed, single-use token
+// bound to the pre-authentication session (authentication.md §5).
+func renderMfaChallenge(r *web.Request, email string, userID int64, enrollment bool) *web.Response {
+	purpose := support.ChallengeLogin
+	if enrollment {
+		purpose = support.ChallengeEnroll
+	}
+	token, err := support.IssueChallenge(r, userID, purpose)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return inertia.Render("Auth/Login", inertia.Props{
+		"challengeToken":    token,
+		"enrollmentRequired": enrollment,
+		"email":             email,
+	})
 }
 
 func Logout(r *web.Request) *web.Response {

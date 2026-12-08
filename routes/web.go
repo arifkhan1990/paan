@@ -73,6 +73,10 @@ func Web(route *routing.Router, cfg *config.Config) {
 		route.Post("/password/forgot", passwords.Forgot).Name("auth.password.forgot")
 		route.Post("/password/reset", passwords.Reset).Name("auth.password.reset")
 		route.Post("/mfa/challenge", auth.ChallengeMfa).Name("auth.mfa.challenge")
+		// Enrolment accepts either a signed-in user or the enrolment challenge
+		// issued to roles that mandate MFA at login.
+		route.Post("/mfa/enroll", auth.EnrollMfa).Name("auth.mfa.enroll")
+		route.Post("/mfa/enroll/confirm", auth.ConfirmEnrollment).Name("auth.mfa.confirm")
 
 		route.Middleware(laravelauth.Authenticate{}, appMiddleware.Audited{}).Group(func(route *routing.Router) {
 			route.Post("/logout", auth.Logout).Name("auth.logout")
@@ -82,8 +86,6 @@ func Web(route *routing.Router, cfg *config.Config) {
 			route.Delete("/sessions/{session}", auth.RevokeSession).Name("auth.sessions.revoke")
 			route.Put("/password", passwords.Change).Name("auth.password.change")
 
-			route.Post("/mfa/enroll", auth.EnrollMfa).Name("auth.mfa.enroll")
-			route.Post("/mfa/enroll/confirm", auth.ConfirmEnrollment).Name("auth.mfa.confirm")
 			route.Delete("/mfa", auth.DisableMfa).Name("auth.mfa.disable")
 			route.Post("/mfa/recovery-codes", auth.RegenerateRecoveryCodes).Name("auth.mfa.recovery-codes")
 

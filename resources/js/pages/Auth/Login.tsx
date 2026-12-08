@@ -1,4 +1,4 @@
-import { useForm } from '@inertiajs/react';
+import { useForm, usePage } from '@inertiajs/react';
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, ShieldCheck, Sparkles } from 'lucide-react';
 import { useState } from 'react';
 
@@ -7,19 +7,123 @@ import Button from '../../components/ui/Button';
 import { Field, Input } from '../../components/ui/Input';
 import ThemeToggle from '../../components/ThemeToggle';
 
+interface Props {
+    [key: string]: unknown;
+    challengeToken?: string;
+    enrollmentRequired?: boolean;
+    email?: string;
+}
+
+type Stage = 'credentials' | 'verify' | 'enroll' | 'done';
+
+interface Enrollment {
+    secret: string;
+    otpauth_uri: string;
+    recovery_codes: string[];
+}
+
+function csrfToken(): string {
+    const cookie = document.cookie.split('; ').find((row) => row.startsWith('XSRF-TOKEN='));
+
+    return cookie ? decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) : '';
+}
+
+async function challengeRequest(path: string, body: Record<string, unknown>) {
+    const response = await fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'X-XSRF-TOKEN': csrfToken(),
+        },
+        body: JSON.stringify(body),
+    });
+    const payload = (await response.json()) as Record<string, unknown>;
+
+    return { ok: response.ok, payload };
+}
+
 export default function Login() {
-    const { data, setData, post, processing, errors } = useForm({
-        email: '',
+    const { challengeToken, enrollmentRequired, email } = usePage<Props>().props;
+    const { data, setData, post, processing, errors, setError, clearErrors } = useForm({
+        email: email ?? '',
         password: '',
         remember: false,
         mfa_code: '',
     });
     const [showPassword, setShowPassword] = useState(false);
+    const [stage, setStage] = useState<Stage>(challengeToken ? 'verify' : 'credentials');
+    const [enrollment, setEnrollment] = useState<Enrollment | null>(null);
+    const [challengeError, setChallengeError] = useState('');
+    const [busy, setBusy] = useState(false);
 
-    function submit(event: React.FormEvent) {
+    async function submit(event: React.FormEvent) {
         event.preventDefault();
-        post('/login');
+        setChallengeError('');
+
+        if (stage === 'credentials') {
+            post('/login');
+
+            return;
+        }
+
+        if (!challengeToken) {
+            return;
+        }
+
+        setBusy(true);
+        clearErrors();
+
+        try {
+            if (stage === 'verify' && enrollmentRequired) {
+                const result = await challengeRequest('/api/v1/auth/mfa/enroll', {
+                    challenge_token: challengeToken,
+                });
+                if (!result.ok) {
+                    setChallengeError('The enrolment challenge is no longer valid. Sign in again.');
+
+                    return;
+                }
+                setEnrollment(result.payload as unknown as Enrollment);
+                setStage('enroll');
+
+                return;
+            }
+
+            if (stage === 'enroll') {
+                const result = await challengeRequest('/api/v1/auth/mfa/enroll/confirm', {
+                    challenge_token: challengeToken,
+                    code: data.mfa_code,
+                });
+                if (!result.ok) {
+                    setError('mfa_code', 'That code did not match your authenticator app.');
+
+                    return;
+                }
+                setStage('done');
+
+                return;
+            }
+
+            const result = await challengeRequest('/api/v1/auth/mfa/challenge', {
+                challenge_token: challengeToken,
+                code: data.mfa_code,
+            });
+            if (!result.ok) {
+                setError('mfa_code', 'That code was rejected. Try the next one from your app.');
+
+                return;
+            }
+            window.location.href = '/dashboard';
+        } catch {
+            setChallengeError('The second-factor service is unavailable. Please try again.');
+        } finally {
+            setBusy(false);
+        }
     }
+
+    const verifying = stage !== 'credentials';
 
     return (
         <div className="grid min-h-screen bg-background lg:grid-cols-[1.05fr_1fr]">
@@ -78,90 +182,142 @@ export default function Login() {
                             <ShieldCheck className="size-3.5" /> Verified alumni only
                         </span>
 
-                        <h1 className="mt-5 text-3xl font-semibold tracking-tight">Welcome back</h1>
+                        <h1 className="mt-5 text-3xl font-semibold tracking-tight">
+                            {stage === 'done' ? 'Two-factor enabled' : 'Welcome back'}
+                        </h1>
                         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                            Sign in with the email address linked to your verified membership.
+                            {stage === 'done'
+                                ? 'Your authenticator is active. Sign in again with a fresh code from the app.'
+                                : verifying
+                                  ? enrollmentRequired
+                                      ? 'Your role requires two-factor authentication. Scan the setup key, then confirm with a code.'
+                                      : 'Enter the six-digit code from your authenticator app to finish signing in.'
+                                  : 'Sign in with the email address linked to your verified membership.'}
                         </p>
 
-                        <form className="mt-8 space-y-5" onSubmit={submit} noValidate>
-                            <Field label="Email address" htmlFor="email" error={errors.email}>
-                                <div className="relative">
-                                    <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                                    <Input
-                                        id="email"
-                                        type="email"
-                                        value={data.email}
-                                        onChange={(event) => setData('email', event.target.value)}
-                                        className="pl-9"
-                                        autoComplete="email"
-                                        placeholder="you@example.com"
-                                        autoFocus
-                                        required
-                                    />
+                        {challengeError && <p className="mt-3 text-sm text-destructive">{challengeError}</p>}
+
+                        {stage === 'enroll' && enrollment && (
+                            <div className="mt-6 space-y-3 rounded-lg border border-border bg-muted/40 p-4 text-xs">
+                                <p className="font-medium">Add this key to your authenticator app</p>
+                                <code className="block break-all font-mono text-[11px]">{enrollment.secret}</code>
+                                <p className="break-all text-muted-foreground">{enrollment.otpauth_uri}</p>
+                                <div>
+                                    <p className="font-medium">Recovery codes — save them now</p>
+                                    <div className="mt-1 grid grid-cols-2 gap-1 font-mono">
+                                        {enrollment.recovery_codes.map((code) => (
+                                            <span key={code}>{code}</span>
+                                        ))}
+                                    </div>
                                 </div>
-                            </Field>
-
-                            <Field label="Password" htmlFor="password" error={errors.password}>
-                                <div className="relative">
-                                    <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                                    <Input
-                                        id="password"
-                                        type={showPassword ? 'text' : 'password'}
-                                        value={data.password}
-                                        onChange={(event) => setData('password', event.target.value)}
-                                        className="px-9"
-                                        autoComplete="current-password"
-                                        required
-                                    />
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowPassword((value) => !value)}
-                                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                                        className="absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                                    >
-                                        {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                                    </button>
-                                </div>
-                            </Field>
-
-                            <Field
-                                label="Authentication code"
-                                htmlFor="mfa_code"
-                                error={errors.mfa_code}
-                                hint="Only if 2FA is enabled"
-                            >
-                                <Input
-                                    id="mfa_code"
-                                    inputMode="numeric"
-                                    value={data.mfa_code}
-                                    onChange={(event) =>
-                                        setData('mfa_code', event.target.value.replace(/\D/g, '').slice(0, 6))
-                                    }
-                                    autoComplete="one-time-code"
-                                    placeholder="123 456"
-                                    className="tracking-[0.2em] tabular-nums"
-                                />
-                            </Field>
-
-                            <div className="flex items-center justify-between gap-3">
-                                <label className="flex items-center gap-2 text-sm text-muted-foreground select-none">
-                                    <input
-                                        type="checkbox"
-                                        checked={data.remember}
-                                        onChange={(event) => setData('remember', event.target.checked)}
-                                        className="size-4 rounded border-input accent-[var(--primary)]"
-                                    />
-                                    Keep me signed in
-                                </label>
-                                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                                    <Sparkles className="size-3.5" /> Session protected
-                                </span>
                             </div>
+                        )}
 
-                            <Button type="submit" size="lg" disabled={processing} className="w-full">
-                                {processing ? 'Signing in…' : 'Sign in'}
-                                {!processing && <ArrowRight />}
-                            </Button>
+                        <form className="mt-8 space-y-5" onSubmit={submit} noValidate>
+                            {!verifying && (
+                                <>
+                                    <Field label="Email address" htmlFor="email" error={errors.email}>
+                                        <div className="relative">
+                                            <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                            <Input
+                                                id="email"
+                                                type="email"
+                                                value={data.email}
+                                                onChange={(event) => setData('email', event.target.value)}
+                                                className="pl-9"
+                                                autoComplete="email"
+                                                placeholder="you@example.com"
+                                                autoFocus
+                                                required
+                                            />
+                                        </div>
+                                    </Field>
+
+                                    <Field label="Password" htmlFor="password" error={errors.password}>
+                                        <div className="relative">
+                                            <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                            <Input
+                                                id="password"
+                                                type={showPassword ? 'text' : 'password'}
+                                                value={data.password}
+                                                onChange={(event) => setData('password', event.target.value)}
+                                                className="px-9"
+                                                autoComplete="current-password"
+                                                required
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowPassword((value) => !value)}
+                                                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                                className="absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                                            >
+                                                {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                                            </button>
+                                        </div>
+                                    </Field>
+                                </>
+                            )}
+
+                            {stage !== 'done' && (
+                                <Field
+                                    label={stage === 'credentials' ? 'Authentication code' : 'Six-digit code'}
+                                    htmlFor="mfa_code"
+                                    error={errors.mfa_code}
+                                    hint={stage === 'credentials' ? 'Only if 2FA is enabled' : undefined}
+                                >
+                                    <Input
+                                        id="mfa_code"
+                                        inputMode="numeric"
+                                        value={data.mfa_code}
+                                        onChange={(event) =>
+                                            setData('mfa_code', event.target.value.replace(/\D/g, '').slice(0, 6))
+                                        }
+                                        autoComplete="one-time-code"
+                                        placeholder="123 456"
+                                        className="tracking-[0.2em] tabular-nums"
+                                    />
+                                </Field>
+                            )}
+
+                            {stage !== 'done' && (
+                                <div className="flex items-center justify-between gap-3">
+                                    {!verifying ? (
+                                        <label className="flex items-center gap-2 text-sm text-muted-foreground select-none">
+                                            <input
+                                                type="checkbox"
+                                                checked={data.remember}
+                                                onChange={(event) => setData('remember', event.target.checked)}
+                                                className="size-4 rounded border-input accent-[var(--primary)]"
+                                            />
+                                            Keep me signed in
+                                        </label>
+                                    ) : (
+                                        <span />
+                                    )}
+                                    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                                        <Sparkles className="size-3.5" /> Session protected
+                                    </span>
+                                </div>
+                            )}
+
+                            {stage === 'done' ? (
+                                <a href="/login" className="inline-block text-sm font-medium text-primary hover:underline">
+                                    Back to sign in →
+                                </a>
+                            ) : (
+                                <Button type="submit" size="lg" disabled={processing || busy} className="w-full">
+                                    {processing || busy
+                                        ? 'Working…'
+                                        : verifying
+                                          ? stage === 'verify' && enrollmentRequired
+                                              ? 'Set up two-factor'
+                                              : stage === 'enroll'
+                                                ? 'Confirm code'
+                                                : 'Verify code'
+                                          : 'Sign in'}
+                                    {!processing && !busy && <ArrowRight />}
+                                </Button>
+                            )}
                         </form>
 
                         <p className="mt-8 border-t border-border pt-6 text-sm leading-relaxed text-muted-foreground">

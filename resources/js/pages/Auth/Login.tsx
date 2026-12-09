@@ -251,7 +251,11 @@ export default function Login() {
                                                 aria-label={showPassword ? 'Hide password' : 'Show password'}
                                                 className="absolute right-2 top-1/2 grid size-7 -translate-y-1/2 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
                                             >
-                                                {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                                                {showPassword ? (
+                                                    <EyeOff className="size-4" />
+                                                ) : (
+                                                    <Eye className="size-4" />
+                                                )}
                                             </button>
                                         </div>
                                     </Field>
@@ -301,7 +305,10 @@ export default function Login() {
                             )}
 
                             {stage === 'done' ? (
-                                <a href="/login" className="inline-block text-sm font-medium text-primary hover:underline">
+                                <a
+                                    href="/login"
+                                    className="inline-block text-sm font-medium text-primary hover:underline"
+                                >
                                     Back to sign in →
                                 </a>
                             ) : (

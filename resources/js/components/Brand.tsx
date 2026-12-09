@@ -18,7 +18,9 @@ export default function Brand({ inverted = false, className, compact = false }: 
                 height={36}
                 className={cn(
                     'size-9 shrink-0 object-contain',
-                    inverted ? 'drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]' : 'drop-shadow-[0_1px_1px_rgba(15,23,42,0.18)]',
+                    inverted
+                        ? 'drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)]'
+                        : 'drop-shadow-[0_1px_1px_rgba(15,23,42,0.18)]',
                 )}
             />
             <span className="min-w-0 leading-tight">

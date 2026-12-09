@@ -56,6 +56,24 @@ npm run dev
 
 The application is served at `http://localhost:8000` by default.
 
+### Email
+
+Local development uses the `log` mailer, so every message is written to the
+application log instead of being delivered. To send verification, password
+reset, event confirmation and waitlist promotion mail for real, add a provider
+key and switch the mailer:
+
+```ini
+MAIL_MAILER=resend
+RESEND_API_KEY=re_...
+MAIL_FROM_ADDRESS=noreply@your-domain
+```
+
+The sender address must belong to a domain verified with the provider. Amazon
+SES works the same way through `MAIL_MAILER=ses` and the `AWS_*` variables. Run
+the queue worker (`laravel queue:work`, or `npm run dev` which starts it) so
+queued mail is actually sent.
+
 ## Common commands
 
 | Task | Command |

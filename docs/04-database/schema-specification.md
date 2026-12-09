@@ -1909,3 +1909,2847 @@ schema.Create(ctx, "mentorship_outcomes", func(table *schema.Blueprint) {
 	table.Check("mentorship_outcomes_rating_check", "rating IS NULL OR rating BETWEEN 1 AND 5")
 })
 ```
+
+---
+
+## 7. Events & ticketing
+
+The events domain owns the public event calendar, ticket inventory, registration
+and waitlist state, attendance capture, payment projections, feedback,
+certificates, and event galleries. Requirement coverage: **PA-12** (events,
+tickets, registrations, attendance, feedback, certificates, galleries),
+supporting **PA-23** (event participation reporting) and **PA-25** (payment
+provider integration; `event_payments` is a projection of the finance payment
+records in §9). Event galleries reuse `media_albums` with
+`owner_type = 'event'` (§15); they are not a separate table.
+
+### `events`
+
+Public event with lifecycle, registration window, capacity, and optional chapter
+or department ownership (BR-EVT-001..003).
+
+```go
+schema.Create(ctx, "events", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("chapter_id").Nullable().References("chapters").NullOnDelete()
+	table.ForeignUUID("department_id").Nullable().References("departments").NullOnDelete()
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.String("title").Length(200)
+	table.String("slug").Length(180).Unique()
+	table.Text("description").Nullable()
+	table.String("event_type").Length(32).Default("meetup")
+	table.String("format").Length(16).Default("in_person")
+	table.String("timezone").Length(64).Default("Asia/Dhaka")
+	table.Timestamp("starts_at")
+	table.Timestamp("ends_at").Nullable()
+	table.Timestamp("registration_opens_at").Nullable()
+	table.Timestamp("registration_closes_at").Nullable()
+	table.String("venue").Length(255).Nullable()
+	table.Integer("capacity").Nullable()
+	table.Boolean("requires_payment").Default(false)
+	table.Boolean("waitlist_enabled").Default(false)
+	table.String("status").Length(32).Default("draft")
+	table.Timestamps()
+
+	table.Index("status", "starts_at")
+	table.Index("chapter_id", "starts_at")
+	table.Index("department_id", "starts_at")
+	table.Index("created_by")
+	table.Check("events_type_check", "event_type IN ('reunion','meetup','seminar','workshop','webinar','networking','sports','cultural','agm','other')")
+	table.Check("events_format_check", "format IN ('in_person','online','hybrid')")
+	table.Check("events_status_check", "status IN ('draft','published','registration_open','registration_closed','completed','cancelled','archived')")
+	table.Check("events_window_check", "ends_at IS NULL OR ends_at > starts_at")
+	table.Check("events_registration_window_check", "registration_closes_at IS NULL OR registration_opens_at IS NULL OR registration_closes_at > registration_opens_at")
+	table.Check("events_capacity_check", "capacity IS NULL OR capacity >= 0")
+})
+```
+
+Implementation note: the current migration (`000019`) creates `events` with
+`type` (not `event_type`), `is_online` (not `format`), and adds `description`,
+`venue`, `capacity`, and `created_by`; `department_id`, the registration window,
+`requires_payment`, and `waitlist_enabled` are not yet migrated. The block above
+is the intended design; a forward migration brings the table to it.
+
+### `event_ticket_types`
+
+Ticket product for an event with price, currency, inventory counters, and
+per-registration limit (BR-EVT-004..009).
+
+```go
+schema.Create(ctx, "event_ticket_types", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("event_id").References("events").CascadeOnDelete()
+	table.String("name").Length(120)
+	table.Decimal("price_amount", 18, 4).Default(0)
+	table.String("currency").Length(3).Default("BDT")
+	table.Integer("quantity_total").Nullable()
+	table.Integer("quantity_reserved").Default(0)
+	table.Integer("quantity_sold").Default(0)
+	table.Integer("max_per_registration").Default(1)
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Index("event_id", "is_active")
+	table.Check("event_ticket_types_price_check", "price_amount >= 0")
+	table.Check("event_ticket_types_quantities_check", "quantity_reserved >= 0 AND quantity_sold >= 0")
+	table.Check("event_ticket_types_capacity_check", "quantity_total IS NULL OR quantity_reserved + quantity_sold <= quantity_total")
+	table.Check("event_ticket_types_limit_check", "max_per_registration BETWEEN 1 AND 10")
+})
+```
+
+Implementation note: the current migration names the money and counter columns
+`price`, `quantity`, and `sold`, and omits `quantity_reserved`,
+`max_per_registration`, and `is_active`.
+
+### `event_registrations`
+
+Registration or waitlist entry for a member or guest, with seat count, payment
+state, and a hashed check-in token (BR-EVT-006/007, 010..017).
+
+```go
+schema.Create(ctx, "event_registrations", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("event_id").References("events").CascadeOnDelete()
+	table.ForeignUUID("ticket_type_id").Nullable().References("event_ticket_types").NullOnDelete()
+	table.ForeignID("user_id").Nullable().References("users").NullOnDelete()
+	table.String("guest_name").Length(200).Nullable()
+	table.String("guest_email").Length(254).Nullable()
+	table.Integer("seat_count").Default(1)
+	table.String("status").Length(32).Default("confirmed")
+	table.String("payment_status").Length(32).Default("not_required")
+	table.String("qr_token_hash").Length(64).Nullable().Unique()
+	table.Timestamp("registered_at")
+	table.Timestamps()
+
+	table.Index("event_id", "status")
+	table.Index("user_id")
+	table.Index("ticket_type_id")
+	table.Check("event_registrations_status_check", "status IN ('pending_payment','confirmed','waitlisted','cancelled','checked_in','attended','no_show')")
+	table.Check("event_registrations_payment_status_check", "payment_status IN ('not_required','pending','paid','refunded','failed')")
+	table.Check("event_registrations_attendee_check", "user_id IS NOT NULL OR guest_email IS NOT NULL")
+	table.Check("event_registrations_seat_check", "seat_count BETWEEN 1 AND 10")
+})
+```
+
+Implementation note: the current migration requires `user_id`, stores the check-in
+token as plaintext `qr_token`, tracks `checked_in_at` here instead of in
+`event_attendance`, and has a plain unique `(event_id, user_id)`; guest
+registrations, `seat_count`, `payment_status`, and `registered_at` are not yet
+migrated.
+
+### `event_attendance`
+
+Attendance record for a registration: one row per check-in, with actor and
+method (BR-EVT-015..017).
+
+```go
+schema.Create(ctx, "event_attendance", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("registration_id").Unique().References("event_registrations").CascadeOnDelete()
+	table.Timestamp("checked_in_at")
+	table.ForeignID("checked_in_by").Nullable().References("users").NullOnDelete()
+	table.String("method").Length(16).Default("qr_scan")
+	table.Timestamps()
+
+	table.Index("checked_in_by")
+	table.Check("event_attendance_method_check", "method IN ('qr_scan','manual','self')")
+})
+```
+
+Implementation note: not yet migrated; check-in is currently recorded by
+`event_registrations.checked_in_at`.
+
+### `event_payments`
+
+Payment projection for a paid registration, linked to the finance payment intent
+and transaction (PA-25, BR-EVT-011).
+
+```go
+schema.Create(ctx, "event_payments", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("registration_id").References("event_registrations").CascadeOnDelete()
+	table.ForeignUUID("payment_intent_id").References("payment_intents").RestrictOnDelete()
+	table.ForeignUUID("payment_transaction_id").Nullable().References("payment_transactions").NullOnDelete()
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.String("status").Length(32).Default("pending")
+	table.Timestamps()
+
+	table.Index("registration_id")
+	table.Index("payment_intent_id")
+	table.Index("payment_transaction_id")
+	table.Check("event_payments_status_check", "status IN ('pending','succeeded','failed','refunded','cancelled')")
+	table.Check("event_payments_amount_check", "amount >= 0")
+})
+```
+
+Implementation note: not yet migrated; event payment state is currently carried on
+`event_registrations.payment_status`.
+
+### `event_feedback`
+
+Post-event feedback: one submission per registration, private by default and
+publishable only by the author (BR-EVT-018).
+
+```go
+schema.Create(ctx, "event_feedback", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("event_id").References("events").CascadeOnDelete()
+	table.ForeignUUID("registration_id").Unique().References("event_registrations").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.Integer("rating")
+	table.Text("comment").Nullable()
+	table.Boolean("is_public").Default(false)
+	table.Timestamps()
+
+	table.Index("event_id", "rating")
+	table.Unique("event_id", "user_id")
+	table.Check("event_feedback_rating_check", "rating BETWEEN 1 AND 5")
+})
+```
+
+Implementation note: the current migration keys feedback by `(event_id, user_id)`
+without a registration link, names the text column `comments`, and omits
+`is_public`.
+
+### `event_certificates`
+
+Issued participation certificate with a public verification code and optional
+rendered file (BR-EVT-019).
+
+```go
+schema.Create(ctx, "event_certificates", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("registration_id").References("event_registrations").CascadeOnDelete()
+	table.String("certificate_number").Length(40).Unique()
+	table.String("verification_code").Length(64).Unique()
+	table.ForeignUUID("media_asset_id").Nullable().References("media_assets").NullOnDelete()
+	table.Timestamp("issued_at")
+	table.Timestamps()
+
+	table.Index("registration_id")
+	table.Index("media_asset_id")
+})
+```
+
+Implementation note: the current migration keys certificates by `(event_id,
+user_id)`, omits the registration link, `verification_code`, and
+`media_asset_id`.
+
+---
+
+## 8. Chapters
+
+The chapters domain owns geographic and interest-based chapters, membership
+requests, and chapter committees. Requirement coverage: **PA-13** (country/city
+chapters, leadership, membership), supporting **PA-12** (chapter events),
+**PA-14** (chapter financial reporting), and **PA-23** (chapter performance). A
+member may belong to more than one chapter (BR-CHP-004); chapter-scoped records
+elsewhere reference `chapters.id` with `scope_type = 'chapter'` in RBAC.
+
+### `chapters`
+
+Chapter aggregate root: type, geography, join policy, lifecycle, and merge
+pointer (BR-CHP-001..003).
+
+```go
+schema.Create(ctx, "chapters", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(160)
+	table.String("slug").Length(160).Unique()
+	table.String("chapter_type").Length(16).Default("country")
+	table.String("country_code").Length(2)
+	table.String("city").Length(120).Nullable()
+	table.Text("description").Nullable()
+	table.String("join_policy").Length(16).Default("request")
+	table.String("status").Length(32).Default("pending")
+	table.UUID("merged_into_chapter_id").Nullable()
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.ForeignUUID("merged_into_chapter_id").References("chapters").NullOnDelete()
+	table.Index("country_code")
+	table.Index("status")
+	table.Index("created_by")
+	table.Index("merged_into_chapter_id")
+	table.Check("chapters_type_check", "chapter_type IN ('country','city','interest')")
+	table.Check("chapters_join_policy_check", "join_policy IN ('open','request','invite')")
+	table.Check("chapters_status_check", "status IN ('pending','forming','active','suspended','archived','merged')")
+	table.Check("chapters_merge_check", "merged_into_chapter_id IS NULL OR status = 'merged'")
+})
+```
+
+Implementation note: the current migration uses `type` and `country` (instead of
+`chapter_type`/`country_code`), adds `description` and `created_by`, and omits
+`join_policy`, `merged_into_chapter_id`, and the `forming`/`archived`/`merged`
+statuses.
+
+### `chapter_memberships`
+
+Chapter membership request and active membership, unique per user and chapter
+(BR-CHP-004..006).
+
+```go
+schema.Create(ctx, "chapter_memberships", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("chapter_id").References("chapters").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.String("role").Length(32).Default("member")
+	table.String("status").Length(32).Default("pending")
+	table.Timestamp("requested_at").Nullable()
+	table.Timestamp("joined_at").Nullable()
+	table.String("removed_reason").Length(255).Nullable()
+	table.Timestamps()
+
+	table.Unique("chapter_id", "user_id")
+	table.Index("user_id", "status")
+	table.Check("chapter_memberships_status_check", "status IN ('pending','active','rejected','left','removed')")
+	table.Check("chapter_memberships_joined_check", "status <> 'active' OR joined_at IS NOT NULL")
+})
+```
+
+`role` carries the leadership/participation label (`member`, `lead`,
+`coordinator`, `president`, `secretary`, `treasurer`) and is not a closed check in
+the schema; authorization uses RBAC, not this label.
+
+Implementation note: the current migration has only `chapter_id`, `user_id`,
+`role`, `status`, and timestamps; it lacks `requested_at`, `joined_at`, and
+`removed_reason`.
+
+### `chapter_committees`
+
+Term-based chapter committee (executive body) for a chapter (BR-CHP-007..010).
+
+```go
+schema.Create(ctx, "chapter_committees", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("chapter_id").References("chapters").CascadeOnDelete()
+	table.Date("term_start")
+	table.Date("term_end").Nullable()
+	table.String("status").Length(32).Default("active")
+	table.Timestamps()
+
+	table.Index("chapter_id", "term_start")
+	table.Check("chapter_committees_status_check", "status IN ('planned','active','completed','dissolved')")
+	table.Check("chapter_committees_term_check", "term_end IS NULL OR term_end >= term_start")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `chapter_committee_members`
+
+Position held by a user on a chapter committee, with term dates (BR-CHP-007..010).
+
+```go
+schema.Create(ctx, "chapter_committee_members", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("chapter_committee_id").References("chapter_committees").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.String("position").Length(64)
+	table.String("status").Length(32).Default("active")
+	table.Date("starts_on")
+	table.Date("ends_on").Nullable()
+	table.Timestamps()
+
+	table.Unique("chapter_committee_id", "user_id", "position")
+	table.Index("user_id", "status")
+	table.Check("chapter_committee_members_position_check", "position IN ('president','vice_president','general_secretary','treasurer','coordinator','member')")
+	table.Check("chapter_committee_members_status_check", "status IN ('appointed','active','ended','resigned')")
+	table.Check("chapter_committee_members_term_check", "ends_on IS NULL OR ends_on >= starts_on")
+})
+```
+
+Implementation note: not yet migrated; chapter leadership API fields map to this
+table.
+
+---
+
+## 9. Finance & ledger
+
+The finance domain owns the chart of accounts, funds, fiscal periods, budgets,
+the double-entry journal, financial transactions, expenses, approval policies,
+reconciliations, exchange rates, payment records, and report exports.
+Requirement coverage: **PA-14** (accounts, budgets, ledgers, expenses, reports),
+**PA-24** (audit), and **PA-25** (payment integration), with the donation,
+fundraising, and scholarship tables specified in §§10–12. Posted journal entries
+and their lines are immutable; corrections are reversal + correcting entry
+(`docs/README.md`). All amounts are `numeric.Decimal` with BDT as the base
+reporting currency.
+
+### `chart_of_accounts`
+
+Account in the general ledger, classified by type and normal balance
+(BR-FIN-001/002).
+
+```go
+schema.Create(ctx, "chart_of_accounts", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("account_code").Length(20).Unique()
+	table.String("name").Length(160)
+	table.String("account_type").Length(32)
+	table.String("normal_balance").Length(8).Default("debit")
+	table.String("currency").Length(3).Default("BDT")
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Index("account_type", "is_active")
+	table.Check("chart_of_accounts_type_check", "account_type IN ('asset','liability','equity','income','expense')")
+	table.Check("chart_of_accounts_normal_balance_check", "normal_balance IN ('debit','credit')")
+	table.Check("chart_of_accounts_balance_consistency_check", "(account_type IN ('asset','expense') AND normal_balance = 'debit') OR (account_type IN ('liability','equity','income') AND normal_balance = 'credit')")
+})
+```
+
+Implementation note: the current migration creates `finance_accounts` with
+`code`, `type`, `currency`, and `is_active`; `normal_balance` is not yet migrated
+and the ERD names (`account_code`, `account_type`) differ.
+
+### `financial_funds`
+
+Fund dimension: unrestricted, restricted, endowment, or scholarship money with
+donor restriction terms (BR-FIN-002..004).
+
+```go
+schema.Create(ctx, "financial_funds", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("code").Length(32).Unique()
+	table.String("name").Length(160)
+	table.String("fund_type").Length(32).Default("unrestricted")
+	table.ForeignID("donor_user_id").Nullable().References("users").NullOnDelete()
+	table.Text("restriction_notes").Nullable()
+	table.Date("restriction_expires_on").Nullable()
+	table.Timestamps()
+
+	table.Index("fund_type")
+	table.Index("donor_user_id")
+	table.Check("financial_funds_type_check", "fund_type IN ('unrestricted','restricted','endowment','scholarship')")
+	table.Check("financial_funds_restriction_check", "fund_type = 'unrestricted' OR restriction_notes IS NOT NULL")
+})
+```
+
+Implementation note: the current migration creates `finance_funds` with `code`,
+`name`, `purpose`, and `is_restricted`; `fund_type`, `donor_user_id`, and the
+restriction expiry are not yet migrated.
+
+### `fiscal_periods`
+
+Accounting period that journals and budgets close against; `journal_sequence`
+allocates entry numbers (BR-FIN-011..013).
+
+```go
+schema.Create(ctx, "fiscal_periods", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(64)
+	table.Date("starts_on")
+	table.Date("ends_on")
+	table.String("status").Length(32).Default("open")
+	table.BigInteger("journal_sequence").Default(0)
+	table.Timestamps()
+
+	table.Unique("starts_on", "ends_on")
+	table.Index("status")
+	table.Check("fiscal_periods_status_check", "status IN ('planned','open','closing','closed','locked')")
+	table.Check("fiscal_periods_window_check", "ends_on > starts_on")
+	table.Check("fiscal_periods_sequence_check", "journal_sequence >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `budgets`
+
+Approved plan for a fiscal period, optionally scoped to a department, chapter,
+or fund (BR-FIN-005..010).
+
+```go
+schema.Create(ctx, "budgets", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("fiscal_period_id").References("fiscal_periods").RestrictOnDelete()
+	table.ForeignUUID("department_id").Nullable().References("departments").NullOnDelete()
+	table.ForeignUUID("chapter_id").Nullable().References("chapters").NullOnDelete()
+	table.ForeignUUID("fund_id").References("financial_funds").RestrictOnDelete()
+	table.String("name").Length(160)
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Decimal("total_amount", 18, 4).Default(0)
+	table.Timestamps()
+
+	table.Index("fiscal_period_id", "status")
+	table.Index("fund_id")
+	table.Index("department_id")
+	table.Index("chapter_id")
+	table.Index("approved_by")
+	table.Check("budgets_status_check", "status IN ('draft','submitted','approved','rejected','closed')")
+	table.Check("budgets_total_check", "total_amount >= 0")
+})
+```
+
+Implementation note: the current migration creates `finance_budgets` with
+`fund_id`, `name`, `fiscal_year`, `amount`, `status`, and `approved_by`, uniquely
+keyed by `(fund_id, fiscal_year)`; the fiscal-period FK and dimension columns are
+not yet migrated.
+
+### `budget_lines`
+
+Per-account allocation and actuals inside a budget (BR-FIN-005..010).
+
+```go
+schema.Create(ctx, "budget_lines", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("budget_id").References("budgets").CascadeOnDelete()
+	table.ForeignUUID("account_id").References("chart_of_accounts").RestrictOnDelete()
+	table.Decimal("planned_amount", 18, 4).Default(0)
+	table.Decimal("actual_amount", 18, 4).Default(0)
+	table.Timestamps()
+
+	table.Unique("budget_id", "account_id")
+	table.Index("account_id")
+	table.Check("budget_lines_amounts_check", "planned_amount >= 0 AND actual_amount >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `journal_entries`
+
+Double-entry journal header: period, date, totals, currency, posting state, and
+reversal links. Posted entries are immutable (BR-FIN-011..013, INV-01..10).
+
+```go
+schema.Create(ctx, "journal_entries", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("fiscal_period_id").References("fiscal_periods").RestrictOnDelete()
+	table.UUID("reversal_of_entry_id").Nullable()
+	table.UUID("reversing_entry_id").Nullable()
+	table.ForeignUUID("financial_transaction_id").Nullable().References("financial_transactions").RestrictOnDelete()
+	table.String("entry_number").Length(32).Unique()
+	table.Date("entry_date")
+	table.Text("description")
+	table.Decimal("total_debit", 18, 4).Default(0)
+	table.Decimal("total_credit", 18, 4).Default(0)
+	table.String("currency").Length(3).Default("BDT")
+	table.Decimal("exchange_rate", 18, 8).Default(1)
+	table.String("status").Length(32).Default("draft")
+	table.String("source_type").Length(64).Nullable()
+	table.ForeignID("posted_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("posted_at").Nullable()
+	table.Timestamps()
+
+	table.ForeignUUID("reversal_of_entry_id").References("journal_entries").RestrictOnDelete()
+	table.ForeignUUID("reversing_entry_id").References("journal_entries").RestrictOnDelete()
+	table.Index("fiscal_period_id", "entry_date")
+	table.Index("status")
+	table.Index("financial_transaction_id")
+	table.Index("posted_by")
+	table.Index("reversal_of_entry_id")
+	table.Index("reversing_entry_id")
+	table.Check("journal_entries_status_check", "status IN ('draft','submitted','approved','rejected','posted','reversed')")
+	table.Check("journal_entries_balanced_check", "status <> 'posted' OR total_debit = total_credit")
+	table.Check("journal_entries_totals_check", "total_debit >= 0 AND total_credit >= 0")
+	table.Check("journal_entries_exchange_rate_check", "exchange_rate > 0")
+	table.Check("journal_entries_reversal_check", "reversal_of_entry_id IS NULL OR reversal_of_entry_id <> id")
+})
+```
+
+Implementation note: the current migration creates `finance_journals` with
+`reference`, `description`, `status`, `created_by`, `submitted_by`,
+`approved_by`, and `posted_at`; period, entry number/date, totals, currency,
+exchange rate, source, and reversal links are not yet migrated.
+
+### `journal_entry_lines`
+
+Debit/credit lines of a journal entry, tagged by fund, department, and chapter,
+in transaction and base currency (BR-FIN-011..013).
+
+```go
+schema.Create(ctx, "journal_entry_lines", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("journal_entry_id").References("journal_entries").CascadeOnDelete()
+	table.ForeignUUID("account_id").References("chart_of_accounts").RestrictOnDelete()
+	table.ForeignUUID("fund_id").Nullable().References("financial_funds").RestrictOnDelete()
+	table.ForeignUUID("department_id").Nullable().References("departments").NullOnDelete()
+	table.ForeignUUID("chapter_id").Nullable().References("chapters").NullOnDelete()
+	table.Decimal("debit_amount", 18, 4).Default(0)
+	table.Decimal("credit_amount", 18, 4).Default(0)
+	table.Decimal("base_debit_amount", 18, 4).Default(0)
+	table.Decimal("base_credit_amount", 18, 4).Default(0)
+	table.Text("description").Nullable()
+	table.Timestamps()
+
+	table.Index("journal_entry_id")
+	table.Index("account_id")
+	table.Index("fund_id")
+	table.Index("department_id")
+	table.Index("chapter_id")
+	table.Check("journal_entry_lines_amounts_check", "debit_amount >= 0 AND credit_amount >= 0 AND base_debit_amount >= 0 AND base_credit_amount >= 0")
+	table.Check("journal_entry_lines_one_side_check", "debit_amount = 0 OR credit_amount = 0")
+})
+```
+
+Implementation note: the current migration creates `finance_journal_lines` with
+`journal_id`, `account_id`, `fund_id`, `debit`, `credit`, `memo`, and
+`created_at`; the base-currency amounts and department/chapter dimensions are not
+yet migrated.
+
+### `financial_transactions`
+
+Business transaction that produces a journal entry and optionally an expense;
+tracks source, amount, dimensions, and maker-checker approval (BR-FIN-013..019).
+
+```go
+schema.Create(ctx, "financial_transactions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("transaction_number").Length(40).Unique()
+	table.String("transaction_type").Length(32)
+	table.String("source_type").Length(64)
+	table.UUID("source_id")
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.Decimal("base_amount", 18, 4)
+	table.ForeignUUID("fund_id").References("financial_funds").RestrictOnDelete()
+	table.ForeignUUID("department_id").Nullable().References("departments").NullOnDelete()
+	table.ForeignUUID("chapter_id").Nullable().References("chapters").NullOnDelete()
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("created_by").References("users").RestrictOnDelete()
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("approved_at").Nullable()
+	table.Timestamps()
+
+	table.Index("source_type", "source_id")
+	table.Index("status")
+	table.Index("fund_id")
+	table.Index("department_id")
+	table.Index("chapter_id")
+	table.Index("created_by")
+	table.Index("approved_by")
+	table.Check("financial_transactions_type_check", "transaction_type IN ('income','expense','transfer','adjustment','refund')")
+	table.Check("financial_transactions_status_check", "status IN ('draft','pending_approval','approved','rejected','posted','void')")
+	table.Check("financial_transactions_amount_check", "amount >= 0 AND base_amount >= 0")
+	table.Check("financial_transactions_approval_check", "status <> 'approved' OR approved_by IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `expenses`
+
+Expense detail attached to a financial transaction: vendor, category, receipt,
+and incurred date (BR-FIN-013).
+
+```go
+schema.Create(ctx, "expenses", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("financial_transaction_id").Unique().References("financial_transactions").RestrictOnDelete()
+	table.UUID("vendor_id").Nullable()
+	table.String("vendor_name").Length(200).Nullable()
+	table.String("category").Length(64)
+	table.UUID("receipt_asset_id").Nullable()
+	table.Date("incurred_on")
+	table.Timestamps()
+
+	table.ForeignUUID("receipt_asset_id").References("media_assets").NullOnDelete()
+	table.Index("category")
+	table.Index("incurred_on")
+	table.Index("receipt_asset_id")
+})
+```
+
+`vendor_id` has no referenced vendor table in the ERD inventory, so it is stored
+as a plain UUID and integrity is enforced by the application until a vendor
+aggregate exists.
+
+Implementation note: the current migration creates `finance_expenses` as a
+standalone expense (budget, payee, amount, currency, description, status,
+requester/approver, paid date) rather than a detail of a financial transaction.
+
+### `approval_policies`
+
+Amount-banded, multi-level approval rules per approvable type and required
+permission (BR-FIN-014..019, DEC-07).
+
+```go
+schema.Create(ctx, "approval_policies", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("approvable_type").Length(64)
+	table.Decimal("min_amount", 18, 4).Default(0)
+	table.Decimal("max_amount", 18, 4).Nullable()
+	table.String("currency").Length(3).Default("BDT")
+	table.Integer("level")
+	table.String("required_permission").Length(64)
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Unique("approvable_type", "level", "currency")
+	table.Check("approval_policies_amount_check", "min_amount >= 0 AND (max_amount IS NULL OR max_amount >= min_amount)")
+	table.Check("approval_policies_level_check", "level >= 1")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `approvals`
+
+One approval decision per level for an approvable record; the maker-checker trail
+(BR-FIN-014..019, PA-22).
+
+```go
+schema.Create(ctx, "approvals", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("approvable_type").Length(64)
+	table.UUID("approvable_id")
+	table.Integer("approval_level")
+	table.ForeignID("approver_id").References("users").RestrictOnDelete()
+	table.String("status").Length(32).Default("pending")
+	table.Text("note").Nullable()
+	table.Timestamp("decided_at").Nullable()
+	table.Timestamps()
+
+	table.Unique("approvable_type", "approvable_id", "approval_level")
+	table.Index("approver_id", "status")
+	table.Check("approvals_status_check", "status IN ('pending','approved','rejected','skipped')")
+	table.Check("approvals_decision_check", "status = 'pending' OR decided_at IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `reconciliations`
+
+Settlement reconciliation for a payment provider, date, and currency
+(PA-25, BR-FIN-033..035).
+
+```go
+schema.Create(ctx, "reconciliations", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("provider").Length(32)
+	table.Date("settlement_date")
+	table.String("currency").Length(3).Default("BDT")
+	table.Decimal("provider_total", 18, 4).Default(0)
+	table.Decimal("ledger_total", 18, 4).Default(0)
+	table.String("status").Length(32).Default("pending")
+	table.ForeignID("reconciled_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Unique("provider", "settlement_date", "currency")
+	table.Index("status")
+	table.Index("reconciled_by")
+	table.Check("reconciliations_status_check", "status IN ('pending','in_progress','matched','discrepancy','closed')")
+	table.Check("reconciliations_totals_check", "provider_total >= 0 AND ledger_total >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `reconciliation_items`
+
+Line-level match between a provider settlement line and a payment transaction
+(PA-25, BR-FIN-033..035).
+
+```go
+schema.Create(ctx, "reconciliation_items", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("reconciliation_id").References("reconciliations").CascadeOnDelete()
+	table.ForeignUUID("payment_transaction_id").Nullable().References("payment_transactions").RestrictOnDelete()
+	table.String("item_type").Length(32)
+	table.Decimal("provider_amount", 18, 4).Default(0)
+	table.Decimal("ledger_amount", 18, 4).Default(0)
+	table.String("resolution").Length(32).Nullable()
+	table.Timestamps()
+
+	table.Index("reconciliation_id", "item_type")
+	table.Index("payment_transaction_id")
+	table.Check("reconciliation_items_type_check", "item_type IN ('matched','provider_only','ledger_only','amount_mismatch')")
+	table.Check("reconciliation_items_resolution_check", "resolution IS NULL OR resolution IN ('pending','accepted','adjusted','ignored')")
+	table.Check("reconciliation_items_amounts_check", "provider_amount >= 0 AND ledger_amount >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `exchange_rates`
+
+Effective-dated FX rate from a base currency to a quote currency, used to
+compute BDT equivalents (`docs/README.md` money rules).
+
+```go
+schema.Create(ctx, "exchange_rates", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("base_currency").Length(3)
+	table.String("quote_currency").Length(3)
+	table.Date("effective_on")
+	table.Decimal("rate", 18, 8)
+	table.String("source").Length(64)
+	table.Timestamps()
+
+	table.Unique("base_currency", "quote_currency", "effective_on")
+	table.Check("exchange_rates_rate_check", "rate > 0")
+	table.Check("exchange_rates_pair_check", "base_currency <> quote_currency")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `payment_intents`
+
+Provider-agnostic payment intent for a purpose and source record, with
+idempotency key and expiry (PA-25).
+
+```go
+schema.Create(ctx, "payment_intents", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("purpose").Length(32)
+	table.UUID("source_id")
+	table.ForeignID("payer_user_id").Nullable().References("users").RestrictOnDelete()
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.String("provider").Length(32)
+	table.String("provider_intent_id").Length(191).Unique()
+	table.String("idempotency_key").Length(191).Unique()
+	table.String("status").Length(32).Default("requires_payment")
+	table.Timestamp("expires_at").Nullable()
+	table.Timestamps()
+
+	table.Index("purpose", "source_id")
+	table.Index("payer_user_id")
+	table.Index("status")
+	table.Check("payment_intents_purpose_check", "purpose IN ('membership','event','donation','pledge','scholarship','other')")
+	table.Check("payment_intents_status_check", "status IN ('requires_payment','processing','succeeded','failed','cancelled','expired')")
+	table.Check("payment_intents_amount_check", "amount > 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `payment_transactions`
+
+Settled provider transaction for an intent, with original currency, exchange
+rate, BDT base amount, and failure reason (PA-25).
+
+```go
+schema.Create(ctx, "payment_transactions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("payment_intent_id").References("payment_intents").RestrictOnDelete()
+	table.String("provider_transaction_id").Length(191).Unique()
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.Decimal("exchange_rate", 18, 8).Default(1)
+	table.Decimal("base_amount", 18, 4)
+	table.String("status").Length(32).Default("pending")
+	table.String("failure_reason").Length(255).Nullable()
+	table.Timestamps()
+
+	table.Index("payment_intent_id")
+	table.Index("status")
+	table.Check("payment_transactions_status_check", "status IN ('pending','succeeded','failed','refunded','partially_refunded')")
+	table.Check("payment_transactions_amounts_check", "amount >= 0 AND base_amount >= 0")
+	table.Check("payment_transactions_exchange_rate_check", "exchange_rate > 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `payment_refunds`
+
+Refund against a payment transaction, with reason, state, and approver
+(PA-25, BR-FIN-050).
+
+```go
+schema.Create(ctx, "payment_refunds", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("payment_transaction_id").References("payment_transactions").RestrictOnDelete()
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.String("reason").Length(32)
+	table.String("status").Length(32).Default("pending")
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Index("payment_transaction_id", "status")
+	table.Index("approved_by")
+	table.Check("payment_refunds_status_check", "status IN ('pending','approved','processed','failed','rejected')")
+	table.Check("payment_refunds_amount_check", "amount > 0")
+	table.Check("payment_refunds_reason_check", "reason IN ('duplicate','fraudulent','requested_by_customer','event_cancelled','other')")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `payment_webhook_events`
+
+Idempotent record of provider webhook events and their processing state
+(PA-25).
+
+```go
+schema.Create(ctx, "payment_webhook_events", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("provider").Length(32)
+	table.String("provider_event_id").Length(191).Unique()
+	table.String("event_type").Length(64)
+	table.String("status").Length(32).Default("received")
+	table.ForeignUUID("payment_transaction_id").Nullable().References("payment_transactions").NullOnDelete()
+	table.Timestamp("received_at")
+	table.Timestamps()
+
+	table.Index("provider", "event_type")
+	table.Index("status")
+	table.Index("payment_transaction_id")
+	table.Check("payment_webhook_events_status_check", "status IN ('received','processed','ignored','failed')")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `report_exports`
+
+Asynchronous financial report export with parameters, stored file, and expiry
+(PA-14, PA-24).
+
+```go
+schema.Create(ctx, "report_exports", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("requested_by").References("users").CascadeOnDelete()
+	table.String("report_key").Length(100)
+	table.JSONB("parameters").Nullable()
+	table.ForeignUUID("media_asset_id").Nullable().References("media_assets").NullOnDelete()
+	table.String("status").Length(32).Default("queued")
+	table.Timestamp("expires_at").Nullable()
+	table.Timestamps()
+
+	table.Index("requested_by", "status")
+	table.Index("status")
+	table.Index("media_asset_id")
+	table.Check("report_exports_status_check", "status IN ('queued','processing','ready','failed','expired')")
+})
+```
+
+Implementation note: the current migration creates `report_exports` with
+`report`, `format`, `status` (`queued|ready|failed`), `path`,
+`requested_by`, and `completed_at`; the media link, parameters, and expiry are
+not yet migrated.
+
+---
+
+## 10. Donations
+
+The donations domain records individual gifts, their payment link, and the
+official receipt. Requirement coverage: **PA-15** (contributions, receipts,
+refunds), supporting **PA-16** (campaign attribution) and **PA-25** (payment
+integration). Campaigns, goals, and pledges are in §11; the ledger side of a
+confirmed gift is in §9 (`financial_transactions`, `journal_entries`).
+
+### `donations`
+
+A single donation: donor (or anonymous), campaign/fund attribution, optional
+pledge installment, payment intent, original and BDT amounts, and confirmation
+state (BR-FIN-041..046).
+
+```go
+schema.Create(ctx, "donations", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("donor_user_id").Nullable().References("users").NullOnDelete()
+	table.ForeignUUID("campaign_id").Nullable().References("donation_campaigns").NullOnDelete()
+	table.ForeignUUID("fund_id").Nullable().References("financial_funds").RestrictOnDelete()
+	table.UUID("pledge_installment_id").Nullable()
+	table.ForeignUUID("payment_intent_id").Unique().References("payment_intents").RestrictOnDelete()
+	table.Decimal("amount", 18, 4)
+	table.String("currency").Length(3).Default("BDT")
+	table.Decimal("exchange_rate", 18, 8).Default(1)
+	table.Decimal("base_amount", 18, 4)
+	table.Boolean("is_anonymous").Default(false)
+	table.String("status").Length(32).Default("pending")
+	table.Timestamp("confirmed_at").Nullable()
+	table.String("provider").Length(32).Nullable()
+	table.String("provider_reference").Length(191).Nullable().Unique()
+	table.Timestamps()
+
+	table.ForeignUUID("pledge_installment_id").References("pledge_installments").NullOnDelete()
+	table.Index("campaign_id", "status")
+	table.Index("donor_user_id")
+	table.Index("fund_id")
+	table.Index("pledge_installment_id")
+	table.Check("donations_status_check", "status IN ('pending','succeeded','failed','refunded','partially_refunded')")
+	table.Check("donations_amount_check", "amount > 0 AND base_amount >= 0")
+	table.Check("donations_exchange_rate_check", "exchange_rate > 0")
+	table.Check("donations_confirmed_check", "status <> 'succeeded' OR confirmed_at IS NOT NULL")
+})
+```
+
+Implementation note: the current migration names the donor column `donor_id`
+(nullable), adds `provider`, `provider_reference`, `receipt_number`, and
+`donated_at`, and omits `fund_id`, `pledge_installment_id`, `payment_intent_id`,
+`exchange_rate`, `base_amount`, `is_anonymous`, and `confirmed_at`. Receipt
+numbers live on `donation_receipts` in the intended design, not on `donations`.
+
+### `donation_receipts`
+
+Official receipt for a confirmed donation, with a verification code and optional
+rendered PDF (PA-15, BR-FIN-050).
+
+```go
+schema.Create(ctx, "donation_receipts", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("donation_id").References("donations").RestrictOnDelete()
+	table.String("receipt_number").Length(40).Unique()
+	table.String("verification_code").Length(64).Unique()
+	table.ForeignUUID("media_asset_id").Nullable().References("media_assets").NullOnDelete()
+	table.String("status").Length(32).Default("issued")
+	table.Timestamp("issued_at")
+	table.Timestamps()
+
+	table.Index("donation_id", "status")
+	table.Index("media_asset_id")
+	table.Check("donation_receipts_status_check", "status IN ('issued','void','reissued')")
+})
+```
+
+Implementation note: not yet migrated; the current donation migration stores a
+nullable `receipt_number` directly on `donations`.
+
+---
+
+## 11. Fundraising
+
+The fundraising domain owns campaigns, campaign goals, and recurring or
+installment pledges. Requirement coverage: **PA-15** (campaigns and
+contributions) and **PA-16** (campaign targets, pledges), supporting **PA-14**
+(fund restrictions) and **PA-25** (payment integration). Actual gifts are
+recorded in §10.
+
+### `donation_campaigns`
+
+Fundraising campaign with target, running total, window, and lifecycle
+(BR-FIN-041..046).
+
+```go
+schema.Create(ctx, "donation_campaigns", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("title").Length(160)
+	table.String("slug").Length(160).Unique()
+	table.Text("description").Nullable()
+	table.ForeignUUID("fund_id").Nullable().References("financial_funds").RestrictOnDelete()
+	table.Decimal("goal_amount", 18, 4)
+	table.Decimal("raised_amount", 18, 4).Default(0)
+	table.String("currency").Length(3).Default("BDT")
+	table.Timestamp("starts_at").Nullable()
+	table.Timestamp("ends_at").Nullable()
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Index("status", "starts_at")
+	table.Index("fund_id")
+	table.Index("created_by")
+	table.Check("donation_campaigns_status_check", "status IN ('draft','active','paused','completed','cancelled')")
+	table.Check("donation_campaigns_amounts_check", "goal_amount >= 0 AND raised_amount >= 0")
+	table.Check("donation_campaigns_window_check", "ends_at IS NULL OR starts_at IS NULL OR ends_at > starts_at")
+})
+```
+
+Implementation note: the current migration creates `donation_campaigns` with
+`title`, `slug`, `description`, `goal_amount`, `raised_amount`, `currency`,
+`status`, `starts_at`, `ends_at`, and `created_by`; the `fund_id` link is not yet
+migrated.
+
+### `fundraising_goals`
+
+Milestone target inside a campaign (PA-16).
+
+```go
+schema.Create(ctx, "fundraising_goals", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("campaign_id").References("donation_campaigns").CascadeOnDelete()
+	table.String("label").Length(160)
+	table.Decimal("target_amount", 18, 4)
+	table.Date("target_date").Nullable()
+	table.String("status").Length(32).Default("active")
+	table.Timestamps()
+
+	table.Index("campaign_id", "status")
+	table.Check("fundraising_goals_status_check", "status IN ('active','achieved','missed','cancelled')")
+	table.Check("fundraising_goals_target_check", "target_amount > 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `pledges`
+
+Donor commitment to give a total amount over a number of installments
+(PA-16).
+
+```go
+schema.Create(ctx, "pledges", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("donor_user_id").References("users").RestrictOnDelete()
+	table.ForeignUUID("campaign_id").Nullable().References("donation_campaigns").NullOnDelete()
+	table.ForeignUUID("fund_id").Nullable().References("financial_funds").RestrictOnDelete()
+	table.Decimal("pledged_amount", 18, 4)
+	table.Integer("installment_count")
+	table.String("frequency").Length(32).Default("monthly")
+	table.String("status").Length(32).Default("active")
+	table.Date("next_due_on").Nullable()
+	table.Timestamps()
+
+	table.Index("donor_user_id", "status")
+	table.Index("campaign_id")
+	table.Index("next_due_on")
+	table.Index("fund_id")
+	table.Check("pledges_frequency_check", "frequency IN ('monthly','quarterly','annual','one_off')")
+	table.Check("pledges_status_check", "status IN ('active','completed','cancelled','defaulted')")
+	table.Check("pledges_amount_check", "pledged_amount > 0")
+	table.Check("pledges_installments_check", "installment_count >= 1")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `pledge_installments`
+
+Scheduled installment of a pledge, paid by at most one donation (PA-16).
+
+```go
+schema.Create(ctx, "pledge_installments", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("pledge_id").References("pledges").CascadeOnDelete()
+	table.Integer("sequence")
+	table.Decimal("amount", 18, 4)
+	table.Date("due_on")
+	table.String("status").Length(32).Default("pending")
+	table.UUID("donation_id").Nullable()
+	table.Timestamps()
+
+	table.ForeignUUID("donation_id").References("donations").NullOnDelete()
+	table.Unique("pledge_id", "sequence")
+	table.Index("due_on", "status")
+	table.Index("donation_id")
+	table.Check("pledge_installments_status_check", "status IN ('pending','paid','overdue','waived','cancelled')")
+	table.Check("pledge_installments_amount_check", "amount > 0")
+	table.Check("pledge_installments_sequence_check", "sequence >= 1")
+	table.Check("pledge_installments_paid_check", "status <> 'paid' OR donation_id IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+---
+
+## 12. Scholarships
+
+The scholarship domain owns award programmes funded from the ledger and the
+applications made against them. Requirement coverage: **PA-17** (scholarships
+funded from the ledger), supporting **PA-14** (fund accounting), **PA-03**
+(academic record evidence), and **PA-23** (award statistics).
+
+### `scholarship_programmes`
+
+Scholarship offering: fund, award amount, slots, application window, and
+lifecycle (BR-FIN-052..056).
+
+```go
+schema.Create(ctx, "scholarship_programmes", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(160)
+	table.String("slug").Length(160).Unique()
+	table.Text("description").Nullable()
+	table.ForeignUUID("fund_id").References("financial_funds").RestrictOnDelete()
+	table.Decimal("award_amount", 18, 4)
+	table.Integer("slots")
+	table.String("status").Length(32).Default("draft")
+	table.Timestamp("opens_at").Nullable()
+	table.Timestamp("closes_at").Nullable()
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Index("status", "closes_at")
+	table.Index("fund_id")
+	table.Index("created_by")
+	table.Check("scholarship_programmes_status_check", "status IN ('draft','open','closed','awarded')")
+	table.Check("scholarship_programmes_amount_check", "award_amount > 0 AND slots > 0")
+	table.Check("scholarship_programmes_window_check", "closes_at IS NULL OR opens_at IS NULL OR closes_at > opens_at")
+})
+```
+
+Implementation note: the current migration creates `scholarships` with `title`,
+`slug`, `description`, `amount`, `status` (`draft|open|closed`), `deadline`, and
+`created_by`; the ERD's `name`, `fund_id`, `slots`, and the opens/closes window
+are not yet migrated.
+
+### `scholarship_applications`
+
+Application for a programme by an applicant, with academic evidence, decision
+state, and awarded amount (PA-17, BR-FIN-052..056).
+
+```go
+schema.Create(ctx, "scholarship_applications", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("programme_id").References("scholarship_programmes").CascadeOnDelete()
+	table.ForeignID("applicant_id").References("users").CascadeOnDelete()
+	table.ForeignUUID("academic_record_id").Nullable().References("academic_records").NullOnDelete()
+	table.Text("statement")
+	table.String("status").Length(32).Default("submitted")
+	table.Decimal("awarded_amount", 18, 4).Nullable()
+	table.ForeignID("decided_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Unique("programme_id", "applicant_id")
+	table.Index("status")
+	table.Index("academic_record_id")
+	table.Index("decided_by")
+	table.Check("scholarship_applications_status_check", "status IN ('submitted','reviewing','awarded','rejected','withdrawn')")
+	table.Check("scholarship_applications_award_check", "awarded_amount IS NULL OR awarded_amount > 0")
+	table.Check("scholarship_applications_decision_check", "status <> 'awarded' OR (awarded_amount IS NOT NULL AND decided_by IS NOT NULL)")
+})
+```
+
+Implementation note: the current migration creates `scholarship_applications`
+with `scholarship_id`, `applicant_id`, `statement`, `status`
+(`submitted|reviewing|awarded|rejected`), `reviewed_by`, and a unique
+`(scholarship_id, applicant_id)`; the academic record link, `awarded_amount`, and
+`decided_by` are not yet migrated.
+
+---
+
+## 13. Recognition
+
+The recognition domain owns achievement categories and alumni achievements,
+awards and their cycles, nominations and reviews, success stories, and featured
+profiles. Requirement coverage: **PA-18** (achievements, awards, nominations,
+success stories, featured alumni), supporting **PA-01** (public recognition
+content) and **PA-23** (recognition statistics). CMS and media tables that share
+the ERD domain grouping are in §15.
+
+### `achievement_categories`
+
+Seeded, administrable category for alumni achievements (PA-18).
+
+```go
+schema.Create(ctx, "achievement_categories", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("code").Length(32).Unique()
+	table.String("name").Length(120)
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Index("is_active")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `alumni_achievements`
+
+Achievement submitted by or for an alumnus, classified, evidenced, and reviewed
+(PA-18).
+
+```go
+schema.Create(ctx, "alumni_achievements", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.ForeignUUID("category_id").Nullable().References("achievement_categories").RestrictOnDelete()
+	table.String("title").Length(200)
+	table.String("achievement_type").Length(64)
+	table.Text("description").Nullable()
+	table.Date("achieved_on").Nullable()
+	table.String("source").Length(64).Nullable()
+	table.String("evidence_reference").Length(255).Nullable()
+	table.String("status").Length(32).Default("pending")
+	table.ForeignID("reviewed_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Index("user_id", "status")
+	table.Index("category_id")
+	table.Index("status")
+	table.Index("reviewed_by")
+	table.Check("alumni_achievements_status_check", "status IN ('pending','approved','rejected','withdrawn')")
+})
+```
+
+Implementation note: the current migration creates `recognition_achievements`
+with `user_id`, `title`, `type`, `description`, `achieved_at`, `status`, and
+`approved_by`; `category_id`, `source`, and `evidence_reference` are not yet
+migrated.
+
+### `awards`
+
+Award definition: category, criteria, and whether self-nomination is allowed
+(PA-18).
+
+```go
+schema.Create(ctx, "awards", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(160)
+	table.String("category").Length(64)
+	table.Text("criteria")
+	table.Boolean("self_nomination_allowed").Default(false)
+	table.Timestamps()
+
+	table.Index("category")
+})
+```
+
+Implementation note: the current migration creates `recognition_awards` as a
+year-based award with `description` and `status`, not as a reusable definition.
+
+### `award_cycles`
+
+One nomination and judging cycle for an award, with slots and winner
+announcement (PA-18).
+
+```go
+schema.Create(ctx, "award_cycles", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("award_id").References("awards").CascadeOnDelete()
+	table.String("name").Length(120)
+	table.Timestamp("nominations_open_at")
+	table.Timestamp("nominations_close_at")
+	table.Integer("recipient_slots").Default(1)
+	table.String("status").Length(32).Default("planned")
+	table.Timestamp("winners_announced_at").Nullable()
+	table.Timestamps()
+
+	table.Index("award_id", "status")
+	table.Check("award_cycles_status_check", "status IN ('planned','nominations','review','announced','closed')")
+	table.Check("award_cycles_window_check", "nominations_close_at > nominations_open_at")
+	table.Check("award_cycles_slots_check", "recipient_slots > 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `award_nominations`
+
+Nomination of an alumnus for an award cycle, with statement, score, and
+posthumous flag (PA-18).
+
+```go
+schema.Create(ctx, "award_nominations", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("cycle_id").References("award_cycles").CascadeOnDelete()
+	table.ForeignID("nominee_user_id").References("users").RestrictOnDelete()
+	table.ForeignID("nominator_user_id").References("users").RestrictOnDelete()
+	table.Text("statement")
+	table.String("status").Length(32).Default("submitted")
+	table.Decimal("total_score", 6, 2).Default(0)
+	table.Boolean("is_posthumous").Default(false)
+	table.Timestamps()
+
+	table.Unique("cycle_id", "nominee_user_id")
+	table.Index("cycle_id", "status")
+	table.Index("nominee_user_id")
+	table.Index("nominator_user_id")
+	table.Check("award_nominations_status_check", "status IN ('submitted','under_review','shortlisted','awarded','rejected','withdrawn')")
+	table.Check("award_nominations_score_check", "total_score >= 0")
+})
+```
+
+Implementation note: the current migration creates `recognition_nominations`
+against a single award (not a cycle) with `reason`, `status`, and `decided_by`,
+uniquely keyed by `(award_id, nominee_id)`; scoring and the posthumous flag are
+not yet migrated.
+
+### `nomination_reviews`
+
+Independent reviewer scoring of a nomination, with conflict declaration
+(PA-18).
+
+```go
+schema.Create(ctx, "nomination_reviews", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("nomination_id").References("award_nominations").CascadeOnDelete()
+	table.ForeignID("reviewer_id").References("users").RestrictOnDelete()
+	table.JSONB("criterion_scores")
+	table.Decimal("total_score", 6, 2)
+	table.String("recommendation").Length(32)
+	table.Boolean("conflict_declared").Default(false)
+	table.Text("note").Nullable()
+	table.Timestamps()
+
+	table.Unique("nomination_id", "reviewer_id")
+	table.Index("reviewer_id")
+	table.Check("nomination_reviews_recommendation_check", "recommendation IN ('award','shortlist','reject','abstain')")
+	table.Check("nomination_reviews_score_check", "total_score >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `success_stories`
+
+Consented success story linked one-to-one to a published article (PA-18,
+PA-01).
+
+```go
+schema.Create(ctx, "success_stories", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("subject_user_id").References("users").RestrictOnDelete()
+	table.ForeignUUID("article_id").Unique().References("cms_articles").RestrictOnDelete()
+	table.String("title").Length(200)
+	table.String("slug").Length(160).Unique()
+	table.Text("summary")
+	table.Boolean("consent_confirmed").Default(false)
+	table.Timestamp("consent_confirmed_at").Nullable()
+	table.String("consent_reference").Length(255).Nullable()
+	table.String("status").Length(32).Default("draft")
+	table.Timestamps()
+
+	table.Index("status")
+	table.Index("subject_user_id")
+	table.Check("success_stories_status_check", "status IN ('draft','review','published','archived','withdrawn')")
+	table.Check("success_stories_consent_check", "consent_confirmed = false OR consent_confirmed_at IS NOT NULL")
+	table.Check("success_stories_publish_check", "status <> 'published' OR consent_confirmed = true")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `featured_profiles`
+
+Time-boxed, consented placement of a member on a public surface (PA-18,
+PA-01).
+
+```go
+schema.Create(ctx, "featured_profiles", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.String("placement").Length(64)
+	table.Integer("position").Default(0)
+	table.Timestamp("starts_at")
+	table.Timestamp("ends_at").Nullable()
+	table.Boolean("consent_confirmed").Default(false)
+	table.Timestamps()
+
+	table.Index("placement", "position")
+	table.Index("user_id")
+	table.Check("featured_profiles_window_check", "ends_at IS NULL OR ends_at > starts_at")
+	table.Check("featured_profiles_position_check", "position >= 0")
+	table.Check("featured_profiles_consent_check", "consent_confirmed = true")
+})
+```
+
+Implementation note: not yet migrated.
+
+---
+
+## 14. Governance & elections
+
+The governance domain owns committees and positions, elections and their
+integrity artefacts (eligibility snapshots, anonymous ballots, receipts,
+selections, results), meetings and minutes, resolutions, complaints, and
+disciplinary cases and actions. Requirement coverage: **PA-19** (committees,
+elections, meetings, resolutions), **PA-24** (audit trails), supporting
+**PA-22** (administrative approvals) and **PA-02** (authenticated, MFA-protected
+voting). The audit log tables grouped under Governance in `erd.md` are specified
+in §17. Ballots are anonymous: the ballot carries no voter id, and the receipt
+links the voter to the ballot only for verification (BR-GOV election rules).
+
+### `association_committees`
+
+Term-based association committee, optionally succeeding a previous committee
+(PA-19).
+
+```go
+schema.Create(ctx, "association_committees", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(160)
+	table.String("slug").Length(160).Unique()
+	table.String("committee_type").Length(32)
+	table.Text("description").Nullable()
+	table.UUID("previous_committee_id").Nullable()
+	table.Date("term_start").Nullable()
+	table.Date("term_end").Nullable()
+	table.String("status").Length(32).Default("planned")
+	table.Timestamps()
+
+	table.ForeignUUID("previous_committee_id").References("association_committees").NullOnDelete()
+	table.Index("committee_type", "status")
+	table.Index("previous_committee_id")
+	table.Check("association_committees_type_check", "committee_type IN ('executive','standing','advisory','electoral','audit','disciplinary')")
+	table.Check("association_committees_status_check", "status IN ('planned','active','dissolved')")
+	table.Check("association_committees_term_check", "term_end IS NULL OR term_start IS NULL OR term_end >= term_start")
+	table.Check("association_committees_succession_check", "previous_committee_id IS NULL OR previous_committee_id <> id")
+})
+```
+
+Implementation note: the current migration creates `governance_committees` with
+`name`, `slug`, `description`, `term_start`, `term_end`, and `is_active`;
+`committee_type`, `previous_committee_id`, and `status` are not yet migrated.
+
+### `committee_positions`
+
+Named, seat-counted position on a committee; elected or appointed (PA-19).
+
+```go
+schema.Create(ctx, "committee_positions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("committee_id").References("association_committees").CascadeOnDelete()
+	table.String("title").Length(120)
+	table.Integer("seats").Default(1)
+	table.Boolean("is_elected").Default(false)
+	table.Timestamps()
+
+	table.Unique("committee_id", "title")
+	table.Check("committee_positions_seats_check", "seats > 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `committee_members`
+
+User serving in a committee position for a term (PA-19).
+
+```go
+schema.Create(ctx, "committee_members", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("committee_id").References("association_committees").CascadeOnDelete()
+	table.ForeignUUID("position_id").References("committee_positions").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").RestrictOnDelete()
+	table.Date("starts_on")
+	table.Date("ends_on").Nullable()
+	table.String("status").Length(32).Default("active")
+	table.Timestamps()
+
+	table.Index("committee_id", "status")
+	table.Index("user_id")
+	table.Index("position_id")
+	table.Check("committee_members_status_check", "status IN ('appointed','active','ended','resigned','removed')")
+	table.Check("committee_members_term_check", "ends_on IS NULL OR ends_on >= starts_on")
+})
+```
+
+Implementation note: the current migration creates `committee_members` with
+`committee_id`, `user_id`, a free-text `position`, `starts_at`, `ends_at`, and a
+unique `(committee_id, user_id, position)`; the normalised position FK and
+`status` are not yet migrated.
+
+### `elections`
+
+Election with nomination, voting, snapshot, and eligibility rules (PA-19).
+
+```go
+schema.Create(ctx, "elections", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("title").Length(160)
+	table.String("slug").Length(160).Unique()
+	table.String("election_type").Length(32)
+	table.Text("description").Nullable()
+	table.Timestamp("nominations_open_at").Nullable()
+	table.Timestamp("nominations_close_at").Nullable()
+	table.Timestamp("voting_opens_at").Nullable()
+	table.Timestamp("voting_closes_at").Nullable()
+	table.Timestamp("snapshot_at").Nullable()
+	table.JSONB("eligibility_rules").Nullable()
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Index("status", "voting_opens_at")
+	table.Index("created_by")
+	table.Check("elections_status_check", "status IN ('draft','nominations','voting','tallied','published','cancelled')")
+	table.Check("elections_nomination_window_check", "nominations_close_at IS NULL OR nominations_open_at IS NULL OR nominations_close_at > nominations_open_at")
+	table.Check("elections_voting_window_check", "voting_closes_at IS NULL OR voting_opens_at IS NULL OR voting_closes_at > voting_opens_at")
+	table.Check("elections_snapshot_check", "snapshot_at IS NULL OR voting_opens_at IS NULL OR snapshot_at <= voting_opens_at")
+})
+```
+
+Implementation note: the current migration creates `governance_elections` with
+`title`, `slug`, `description`, `status` (`draft|open|closed|cancelled`),
+`opens_at`, `closes_at`, and `created_by`; the separate nomination/voting
+windows, snapshot, eligibility rules, and `election_type` are not yet migrated.
+
+### `election_positions`
+
+Contested position within an election, with seat count (PA-19).
+
+```go
+schema.Create(ctx, "election_positions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").CascadeOnDelete()
+	table.String("title").Length(120)
+	table.Integer("seats").Default(1)
+	table.Timestamps()
+
+	table.Unique("election_id", "title")
+	table.Check("election_positions_seats_check", "seats > 0")
+})
+```
+
+Implementation note: not yet migrated; the current candidate table stores `position` as free text.
+
+### `election_candidates`
+
+Candidate standing for one election position, with statement and eligibility
+outcome (PA-19).
+
+```go
+schema.Create(ctx, "election_candidates", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").CascadeOnDelete()
+	table.ForeignUUID("position_id").References("election_positions").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").RestrictOnDelete()
+	table.Text("statement")
+	table.String("status").Length(32).Default("nominated")
+	table.Text("disqualification_reason").Nullable()
+	table.Timestamps()
+
+	table.Unique("election_id", "position_id", "user_id")
+	table.Index("user_id")
+	table.Check("election_candidates_status_check", "status IN ('nominated','approved','disqualified','withdrawn')")
+	table.Check("election_candidates_disqualification_check", "status <> 'disqualified' OR disqualification_reason IS NOT NULL")
+})
+```
+
+Implementation note: the current migration creates `election_candidates` with
+`election_id`, `user_id`, free-text `position`, `manifesto`, and a unique
+`(election_id, user_id, position)`; the position FK, status, and
+disqualification reason are not yet migrated.
+
+### `election_eligibility_snapshots`
+
+Immutable, versioned eligibility decision per user at snapshot time; the
+authoritative voter roll (PA-19).
+
+```go
+schema.Create(ctx, "election_eligibility_snapshots", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").CascadeOnDelete()
+	table.Integer("version")
+	table.ForeignID("user_id").References("users").RestrictOnDelete()
+	table.UUID("membership_id").Nullable()
+	table.Boolean("is_eligible")
+	table.String("reason").Length(255).Nullable()
+	table.Timestamp("taken_at")
+	table.Timestamps()
+
+	table.ForeignUUID("membership_id").References("memberships").RestrictOnDelete()
+	table.Unique("election_id", "version", "user_id")
+	table.Index("election_id", "is_eligible")
+	table.Index("user_id")
+	table.Index("membership_id")
+	table.Check("election_eligibility_snapshots_version_check", "version >= 1")
+	table.Check("election_eligibility_snapshots_reason_check", "is_eligible = true OR reason IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `ballots`
+
+Anonymous submitted ballot; `ballot_hash` lets the tally be verified without
+identifying the voter (PA-19).
+
+```go
+schema.Create(ctx, "ballots", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").RestrictOnDelete()
+	table.String("ballot_hash").Length(64).Unique()
+	table.Timestamp("submitted_at")
+	table.Timestamps()
+
+	table.Index("election_id", "submitted_at")
+})
+```
+
+Implementation note: not yet migrated; the current `election_ballots` table stores
+`voter_id` and a single `candidate_id`, which is not a secret ballot.
+
+### `ballot_receipts`
+
+Voter-facing receipt proving a ballot was accepted, without exposing its
+contents (PA-19).
+
+```go
+schema.Create(ctx, "ballot_receipts", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").RestrictOnDelete()
+	table.ForeignID("voter_user_id").References("users").RestrictOnDelete()
+	table.ForeignUUID("ballot_id").References("ballots").RestrictOnDelete()
+	table.String("receipt_code").Length(64).Unique()
+	table.String("status").Length(32).Default("issued")
+	table.Timestamp("submitted_at").Nullable()
+	table.Timestamps()
+
+	table.Unique("election_id", "voter_user_id")
+	table.Index("voter_user_id")
+	table.Index("ballot_id")
+	table.Check("ballot_receipts_status_check", "status IN ('issued','submitted','verified','void')")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `ballot_selections`
+
+Ranked choice on a ballot; no voter link, unique per position and rank (PA-19).
+
+```go
+schema.Create(ctx, "ballot_selections", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("ballot_id").References("ballots").CascadeOnDelete()
+	table.ForeignUUID("election_position_id").References("election_positions").RestrictOnDelete()
+	table.ForeignUUID("candidate_id").References("election_candidates").RestrictOnDelete()
+	table.Integer("preference_rank")
+	table.Timestamps()
+
+	table.Unique("ballot_id", "election_position_id", "preference_rank")
+	table.Unique("ballot_id", "candidate_id")
+	table.Index("candidate_id")
+	table.Check("ballot_selections_rank_check", "preference_rank >= 1")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `election_results`
+
+Published count per position and candidate, with winner/runoff flags and
+verification (PA-19).
+
+```go
+schema.Create(ctx, "election_results", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("election_id").References("elections").RestrictOnDelete()
+	table.ForeignUUID("position_id").References("election_positions").RestrictOnDelete()
+	table.ForeignUUID("candidate_id").References("election_candidates").RestrictOnDelete()
+	table.Integer("vote_count").Default(0)
+	table.Boolean("is_winner").Default(false)
+	table.Boolean("is_runoff").Default(false)
+	table.ForeignID("verified_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("published_at").Nullable()
+	table.Timestamps()
+
+	table.Unique("election_id", "position_id", "candidate_id")
+	table.Index("verified_by")
+	table.Check("election_results_vote_count_check", "vote_count >= 0")
+	table.Check("election_results_published_check", "published_at IS NULL OR verified_by IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `meeting_records`
+
+Meeting of a governance body with time, place, chair, and lifecycle (PA-19).
+
+```go
+schema.Create(ctx, "meeting_records", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("meeting_type").Length(32)
+	table.String("title").Length(200)
+	table.Timestamp("scheduled_at")
+	table.String("location").Length(255).Nullable()
+	table.String("status").Length(32).Default("scheduled")
+	table.ForeignID("chair_id").Nullable().References("users").NullOnDelete()
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Index("scheduled_at")
+	table.Index("status")
+	table.Index("chair_id")
+	table.Index("created_by")
+	table.Check("meeting_records_type_check", "meeting_type IN ('agm','executive','committee','emergency')")
+	table.Check("meeting_records_status_check", "status IN ('scheduled','completed','cancelled')")
+})
+```
+
+Implementation note: the current migration creates `governance_meetings` with
+`title`, `scheduled_at`, `location`, `status`, inline `minutes`, and
+`created_by`; `meeting_type` and `chair_id` are not yet migrated.
+
+### `meeting_attendees`
+
+Attendance outcome per invited user (PA-19).
+
+```go
+schema.Create(ctx, "meeting_attendees", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("meeting_id").References("meeting_records").CascadeOnDelete()
+	table.ForeignID("user_id").References("users").RestrictOnDelete()
+	table.String("attendance").Length(32).Default("invited")
+	table.Timestamp("recorded_at").Nullable()
+	table.Timestamps()
+
+	table.Unique("meeting_id", "user_id")
+	table.Index("user_id")
+	table.Check("meeting_attendees_attendance_check", "attendance IN ('invited','present','absent','excused','late','proxy')")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `meeting_minutes`
+
+Approved and published minutes for a meeting, one per meeting (PA-19).
+
+```go
+schema.Create(ctx, "meeting_minutes", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("meeting_id").Unique().References("meeting_records").CascadeOnDelete()
+	table.Text("body")
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("published_at").Nullable()
+	table.Timestamps()
+
+	table.Index("approved_by")
+	table.Check("meeting_minutes_status_check", "status IN ('draft','approved','published')")
+	table.Check("meeting_minutes_publish_check", "status <> 'published' OR published_at IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated; the current meeting table stores minutes inline.
+
+### `resolutions`
+
+Formal resolution: number, mover/seconder, vote counts, status, and effective
+date (PA-19).
+
+```go
+schema.Create(ctx, "resolutions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("meeting_id").Nullable().References("meeting_records").NullOnDelete()
+	table.String("resolution_number").Length(32).Unique()
+	table.String("title").Length(200)
+	table.Text("body")
+	table.ForeignID("mover_id").References("users").RestrictOnDelete()
+	table.ForeignID("seconder_id").References("users").RestrictOnDelete()
+	table.Integer("votes_for").Default(0)
+	table.Integer("votes_against").Default(0)
+	table.Integer("abstentions").Default(0)
+	table.String("status").Length(32).Default("proposed")
+	table.Date("effective_on").Nullable()
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Index("meeting_id")
+	table.Index("status")
+	table.Index("mover_id")
+	table.Index("seconder_id")
+	table.Index("created_by")
+	table.Check("resolutions_status_check", "status IN ('proposed','passed','rejected','withdrawn')")
+	table.Check("resolutions_votes_check", "votes_for >= 0 AND votes_against >= 0 AND abstentions >= 0")
+	table.Check("resolutions_effective_check", "status <> 'passed' OR effective_on IS NOT NULL")
+})
+```
+
+Implementation note: the current migration creates `governance_resolutions`
+with `meeting_id`, `title`, `body`, `status` (`proposed|passed|rejected`), and
+`created_by`; number, mover/seconder, votes, and effective date are not yet
+migrated.
+
+### `complaints`
+
+Complaint or concern intake, optionally anonymous, with assignment and
+resolution (PA-19).
+
+```go
+schema.Create(ctx, "complaints", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("complainant_id").Nullable().References("users").NullOnDelete()
+	table.String("category").Length(64)
+	table.String("subject").Length(200)
+	table.Text("body")
+	table.Boolean("is_anonymous").Default(false)
+	table.String("status").Length(32).Default("open")
+	table.Text("resolution").Nullable()
+	table.ForeignID("assigned_to").Nullable().References("users").NullOnDelete()
+	table.Timestamp("resolved_at").Nullable()
+	table.Timestamps()
+
+	table.Index("status")
+	table.Index("assigned_to", "status")
+	table.Index("complainant_id")
+	table.Check("complaints_status_check", "status IN ('open','investigating','resolved','dismissed')")
+	table.Check("complaints_complainant_check", "is_anonymous = true OR complainant_id IS NOT NULL")
+	table.Check("complaints_resolved_check", "status NOT IN ('resolved','dismissed') OR resolved_at IS NOT NULL")
+})
+```
+
+Implementation note: the current migration creates `governance_complaints`
+with a required `complainant_id`, `subject`, `body`, `status`
+(`open|investigating|resolved|dismissed`), `resolution`, and `handled_by`;
+`category`, `is_anonymous`, `assigned_to`, and `resolved_at` are not yet
+migrated.
+
+### `disciplinary_cases`
+
+Case opened from a complaint against a member, with charges, decision, and
+timestamp (PA-19).
+
+```go
+schema.Create(ctx, "disciplinary_cases", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("complaint_id").Nullable().References("complaints").NullOnDelete()
+	table.ForeignID("subject_user_id").References("users").RestrictOnDelete()
+	table.Text("charges")
+	table.String("status").Length(32).Default("open")
+	table.Text("decision").Nullable()
+	table.Timestamp("decided_at").Nullable()
+	table.Timestamps()
+
+	table.Index("subject_user_id", "status")
+	table.Index("status")
+	table.Index("complaint_id")
+	table.Check("disciplinary_cases_status_check", "status IN ('open','investigating','hearing','decided','dismissed','appealed')")
+	table.Check("disciplinary_cases_decision_check", "status <> 'decided' OR (decision IS NOT NULL AND decided_at IS NOT NULL)")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `disciplinary_actions`
+
+Sanction imposed by a decided case, with term and imposer (PA-19).
+
+```go
+schema.Create(ctx, "disciplinary_actions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("case_id").References("disciplinary_cases").CascadeOnDelete()
+	table.String("action_type").Length(32)
+	table.Text("description")
+	table.Date("starts_on")
+	table.Date("ends_on").Nullable()
+	table.ForeignID("imposed_by").References("users").RestrictOnDelete()
+	table.Timestamps()
+
+	table.Index("case_id")
+	table.Index("imposed_by")
+	table.Check("disciplinary_actions_type_check", "action_type IN ('warning','suspension','expulsion','restriction','community_service')")
+	table.Check("disciplinary_actions_term_check", "ends_on IS NULL OR ends_on >= starts_on")
+})
+```
+
+Implementation note: not yet migrated.
+
+---
+
+## 15. CMS
+
+The content domain owns public pages, news/articles and their categories, menus,
+homepage sections, redirects, revision history, the media library (folders,
+assets, albums, album items, usages), and the shared `media_albums` aggregate
+used by event galleries. Requirement coverage: **PA-01** (public website,
+homepage, news, gallery, SEO metadata), supporting **PA-18** (recognition
+content) and **PA-21** (announcements published through the CMS). Content is
+soft-deleted and every publish action writes a `content_revisions` row
+(PA-01-003).
+
+### `cms_pages`
+
+Static public page with publish window, SEO metadata, and approval (PA-01).
+
+```go
+schema.Create(ctx, "cms_pages", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("slug").Length(160).Unique()
+	table.String("title").Length(200)
+	table.String("page_type").Length(32).Default("standard")
+	table.Text("body")
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("author_id").References("users").RestrictOnDelete()
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("publish_at").Nullable()
+	table.Timestamp("unpublish_at").Nullable()
+	table.String("meta_title").Length(200).Nullable()
+	table.Text("meta_description").Nullable()
+	table.String("canonical_url").Length(500).Nullable()
+	table.Timestamps()
+	table.SoftDeletes()
+
+	table.Index("status", "publish_at")
+	table.Index("author_id")
+	table.Index("approved_by")
+	table.Check("cms_pages_status_check", "status IN ('draft','review','scheduled','published','archived')")
+	table.Check("cms_pages_window_check", "unpublish_at IS NULL OR publish_at IS NULL OR unpublish_at > publish_at")
+})
+```
+
+Implementation note: the current migration creates `cms_pages` with `title`,
+`slug`, `body`, `status` (`draft|published|scheduled`), `published_at`,
+`author_id`, `seo_title`, and `seo_description`; `page_type`, `approved_by`,
+`publish_at`, `unpublish_at`, `meta_title`, `canonical_url`, and soft deletes are
+not yet migrated (`seo_title`/`seo_description` correspond to
+`meta_title`/`meta_description`).
+
+### `cms_articles`
+
+News or article content with type, excerpt, publish window, Open Graph image,
+and view counter (PA-01, PA-18).
+
+```go
+schema.Create(ctx, "cms_articles", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("slug").Length(160).Unique()
+	table.String("title").Length(200)
+	table.String("article_type").Length(32).Default("news")
+	table.Text("excerpt").Nullable()
+	table.Text("body")
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("author_id").References("users").RestrictOnDelete()
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("published_at").Nullable()
+	table.Timestamp("publish_at").Nullable()
+	table.ForeignUUID("og_image_asset_id").Nullable().References("media_assets").NullOnDelete()
+	table.BigInteger("view_count").Default(0)
+	table.Timestamps()
+	table.SoftDeletes()
+
+	table.Index("status", "publish_at")
+	table.Index("article_type", "published_at")
+	table.Index("author_id")
+	table.Index("approved_by")
+	table.Index("og_image_asset_id")
+	table.Check("cms_articles_status_check", "status IN ('draft','review','scheduled','published','archived')")
+	table.Check("cms_articles_view_count_check", "view_count >= 0")
+})
+```
+
+Implementation note: the current migration creates `cms_articles` with `title`,
+`slug`, `excerpt`, `body`, free-text `category`, `status`
+(`draft|published|scheduled`), `published_at`, and `author_id`; `article_type`,
+`approved_by`, `publish_at`, the Open Graph image, and `view_count` are not yet
+migrated.
+
+### `cms_article_categories`
+
+Category taxonomy for articles (PA-01).
+
+```go
+schema.Create(ctx, "cms_article_categories", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(120)
+	table.String("slug").Length(160).Unique()
+	table.Timestamps()
+})
+```
+
+Implementation note: not yet migrated. The ERD shows a many-to-many between
+`cms_articles` and `cms_article_categories` but itemises no association table;
+the current migration stores a free-text `category` on `cms_articles`. A forward
+migration must add the association (or the ERD must be amended) before the
+taxonomy is usable.
+
+### `cms_menus`
+
+Named navigation menu keyed by display location (PA-01).
+
+```go
+schema.Create(ctx, "cms_menus", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("location").Length(32).Unique()
+	table.String("name").Length(120)
+	table.Timestamps()
+})
+```
+
+Implementation note: not yet migrated; the current `cms_menu_items` stores
+`location` directly.
+
+### `cms_menu_items`
+
+Ordered, optionally nested menu entry pointing at internal content or an
+external URL (PA-01).
+
+```go
+schema.Create(ctx, "cms_menu_items", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("menu_id").References("cms_menus").CascadeOnDelete()
+	table.UUID("parent_item_id").Nullable()
+	table.String("label").Length(120)
+	table.String("link_type").Length(32).Default("external")
+	table.UUID("target_id").Nullable()
+	table.String("url").Length(500).Nullable()
+	table.Integer("position").Default(0)
+	table.String("visibility").Length(16).Default("public")
+	table.Timestamps()
+
+	table.ForeignUUID("parent_item_id").References("cms_menu_items").NullOnDelete()
+	table.Index("menu_id", "position")
+	table.Index("parent_item_id")
+	table.Check("cms_menu_items_link_type_check", "link_type IN ('page','article','event','album','external','none')")
+	table.Check("cms_menu_items_target_check", "link_type = 'none' OR url IS NOT NULL OR target_id IS NOT NULL")
+	table.Check("cms_menu_items_visibility_check", "visibility IN ('public','members','admin')")
+	table.Check("cms_menu_items_position_check", "position >= 0")
+	table.Check("cms_menu_items_parent_check", "parent_item_id IS NULL OR parent_item_id <> id")
+})
+```
+
+Implementation note: the current migration creates `cms_menu_items` with
+`label`, `url`, `location`, `sort_order`, and `is_active`, without a menu FK,
+nesting, link type, or visibility.
+
+### `cms_homepage_sections`
+
+Ordered, configurable homepage section rendered from CMS data (PA-01,
+PA-01-001).
+
+```go
+schema.Create(ctx, "cms_homepage_sections", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("section_type").Length(64)
+	table.String("title").Length(200).Nullable()
+	table.Integer("position").Default(0)
+	table.JSONB("config")
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Index("position")
+	table.Check("cms_homepage_sections_position_check", "position >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `cms_redirects`
+
+Managed HTTP redirect for moved content, preserving SEO equity (PA-01,
+PA-01-010).
+
+```go
+schema.Create(ctx, "cms_redirects", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("from_path").Length(500).Unique()
+	table.String("to_path").Length(500)
+	table.Integer("status_code").Default(301)
+	table.Boolean("is_active").Default(true)
+	table.Timestamps()
+
+	table.Check("cms_redirects_status_check", "status_code IN (301,302,307,308)")
+	table.Check("cms_redirects_loop_check", "from_path <> to_path")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `content_revisions`
+
+Immutable version history for any revisable content, with review state
+(PA-01-003).
+
+```go
+schema.Create(ctx, "content_revisions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("revisable_type").Length(64)
+	table.UUID("revisable_id")
+	table.Integer("version")
+	table.JSONB("content")
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("author_id").References("users").RestrictOnDelete()
+	table.ForeignID("reviewed_by").Nullable().References("users").NullOnDelete()
+	table.Text("review_note").Nullable()
+	table.Timestamps()
+
+	table.Unique("revisable_type", "revisable_id", "version")
+	table.Index("status")
+	table.Index("author_id")
+	table.Index("reviewed_by")
+	table.Check("content_revisions_version_check", "version >= 1")
+	table.Check("content_revisions_status_check", "status IN ('draft','pending_review','approved','rejected','published')")
+})
+```
+
+Implementation note: not yet migrated; the current CMS tables update in place.
+
+### `media_folders`
+
+Nested folder for the media library (PA-01-006).
+
+```go
+schema.Create(ctx, "media_folders", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(120)
+	table.UUID("parent_folder_id").Nullable()
+	table.Timestamps()
+
+	table.ForeignUUID("parent_folder_id").References("media_folders").NullOnDelete()
+	table.Index("parent_folder_id")
+	table.Check("media_folders_parent_check", "parent_folder_id IS NULL OR parent_folder_id <> id")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `media_assets`
+
+Stored file with disk, path, checksum, visibility, processing status, and
+derivative metadata (PA-01-006, PA-06-006).
+
+```go
+schema.Create(ctx, "media_assets", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("folder_id").Nullable().References("media_folders").NullOnDelete()
+	table.String("disk").Length(32).Default("local")
+	table.String("path").Length(500).Unique()
+	table.String("original_name").Length(255)
+	table.String("mime_type").Length(100)
+	table.BigInteger("size_bytes")
+	table.String("checksum").Length(64).Nullable()
+	table.String("visibility").Length(16).Default("private")
+	table.String("status").Length(32).Default("ready")
+	table.JSONB("derivatives").Nullable()
+	table.ForeignID("uploaded_by").References("users").RestrictOnDelete()
+	table.Timestamps()
+	table.SoftDeletes()
+
+	table.Index("folder_id")
+	table.Index("visibility", "status")
+	table.Index("uploaded_by")
+	table.Check("media_assets_visibility_check", "visibility IN ('public','members','private')")
+	table.Check("media_assets_status_check", "status IN ('processing','ready','failed','quarantined')")
+	table.Check("media_assets_size_check", "size_bytes >= 0")
+})
+```
+
+Implementation note: the current migration creates `cms_media` with `path`,
+`name`, `mime_type`, `size_bytes`, `uploaded_by`, and `created_at`; folders,
+checksum, visibility, status, derivatives, and soft deletes are not yet
+migrated.
+
+### `media_albums`
+
+Gallery album for an owning entity (event, chapter, …) or a standalone album
+(PA-01-006). Event galleries are rows with `owner_type = 'event'`.
+
+```go
+schema.Create(ctx, "media_albums", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("owner_type").Length(64)
+	table.UUID("owner_id")
+	table.String("title").Length(200)
+	table.String("slug").Length(160).Unique()
+	table.String("visibility").Length(16).Default("public")
+	table.String("status").Length(32).Default("draft")
+	table.Timestamp("published_at").Nullable()
+	table.Timestamps()
+	table.SoftDeletes()
+
+	table.Index("owner_type", "owner_id")
+	table.Index("status", "published_at")
+	table.Check("media_albums_visibility_check", "visibility IN ('public','members','private')")
+	table.Check("media_albums_status_check", "status IN ('draft','published','archived')")
+})
+```
+
+Implementation note: not yet migrated. `owner_type` is a string discriminator
+with no database FK; `owner_id` integrity is enforced in application logic.
+
+### `media_album_items`
+
+Ordered image in an album with caption, credit, capture date, and consent flag
+(PA-01-006).
+
+```go
+schema.Create(ctx, "media_album_items", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("album_id").References("media_albums").CascadeOnDelete()
+	table.ForeignUUID("media_asset_id").References("media_assets").CascadeOnDelete()
+	table.String("caption").Length(500).Nullable()
+	table.String("credit").Length(200).Nullable()
+	table.Date("taken_on").Nullable()
+	table.Integer("position").Default(0)
+	table.Boolean("consent_confirmed").Default(false)
+	table.Timestamps()
+
+	table.Unique("album_id", "media_asset_id")
+	table.Index("album_id", "position")
+	table.Index("media_asset_id")
+	table.Check("media_album_items_position_check", "position >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `media_usages`
+
+Reference from a media asset to the content record that uses it (PA-01-006).
+
+```go
+schema.Create(ctx, "media_usages", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("media_asset_id").References("media_assets").CascadeOnDelete()
+	table.String("usable_type").Length(64)
+	table.UUID("usable_id")
+	table.Timestamps()
+
+	table.Unique("media_asset_id", "usable_type", "usable_id")
+	table.Index("usable_type", "usable_id")
+})
+```
+
+Implementation note: not yet migrated.
+
+---
+
+## 16. Notifications
+
+The notifications domain owns templates, in-app notifications and delivery
+attempts, per-user channel preferences, announcements and their audiences,
+newsletters and subscriptions, and the email suppression list. Requirement
+coverage: **PA-21** (announcements, email, in-app notifications, logs,
+failed-delivery tracking), supporting **PA-01** (public announcements) and
+**PA-12** (event announcements). Delivery is asynchronous through the outbox
+(§17); no table in this section stores a raw provider credential.
+
+### `notification_templates`
+
+Versioned, localised template per notification key and channel (PA-21).
+
+```go
+schema.Create(ctx, "notification_templates", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("notification_key").Length(100)
+	table.String("channel").Length(32)
+	table.String("locale").Length(8).Default("en")
+	table.Integer("version").Default(1)
+	table.String("subject").Length(255)
+	table.Text("body_md")
+	table.JSONB("variables").Nullable()
+	table.String("status").Length(32).Default("active")
+	table.Timestamps()
+
+	table.Unique("notification_key", "channel", "locale", "version")
+	table.Index("notification_key", "status")
+	table.Check("notification_templates_channel_check", "channel IN ('email','in_app','sms','push')")
+	table.Check("notification_templates_status_check", "status IN ('active','inactive')")
+	table.Check("notification_templates_version_check", "version >= 1")
+})
+```
+
+Implementation note: the current migration creates `notification_templates`
+with a unique `key`, `channel`, `subject`, `body`, and `is_active`; locale,
+versioning, and variables are not yet migrated.
+
+### `notifications`
+
+In-app notification for a user, rendered from a template key, with dedupe key
+and read state (PA-21).
+
+```go
+schema.Create(ctx, "notifications", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.String("notification_key").Length(100)
+	table.String("category").Length(64)
+	table.String("title").Length(200)
+	table.Text("body").Nullable()
+	table.String("url").Length(500).Nullable()
+	table.JSONB("payload").Nullable()
+	table.String("dedupe_key").Length(191).Nullable()
+	table.Timestamp("read_at").Nullable()
+	table.Timestamp("created_at").UseCurrent()
+
+	table.Index("user_id", "read_at")
+	table.Index("category")
+	table.Index("dedupe_key")
+})
+```
+
+Implementation note: the current migration creates `notifications` with
+`user_id`, `type`, `title`, `body`, `url`, `read_at`, and `created_at`;
+`notification_key`, `category`, `payload`, and `dedupe_key` are not yet migrated.
+
+### `notification_deliveries`
+
+One delivery attempt per notification and channel, with provider message id and
+error code (PA-21).
+
+```go
+schema.Create(ctx, "notification_deliveries", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("notification_id").References("notifications").CascadeOnDelete()
+	table.String("channel").Length(32)
+	table.String("provider").Length(32).Nullable()
+	table.String("status").Length(32).Default("queued")
+	table.Integer("attempts").Default(0)
+	table.String("provider_message_id").Length(191).Nullable()
+	table.String("error_code").Length(64).Nullable()
+	table.Timestamp("sent_at").Nullable()
+	table.Timestamp("created_at").UseCurrent()
+
+	table.Index("notification_id", "channel")
+	table.Index("status")
+	table.Check("notification_deliveries_status_check", "status IN ('queued','sent','failed','bounced','suppressed')")
+	table.Check("notification_deliveries_attempts_check", "attempts >= 0")
+})
+```
+
+Implementation note: the current migration creates `notification_deliveries`
+with a nullable `notification_id` (null on delete), `channel`, `status`
+(`queued|sent|failed`), `error`, `sent_at`, and `created_at`; `provider`,
+`attempts`, `provider_message_id`, and `error_code` are not yet migrated.
+
+### `notification_preferences`
+
+Per-user opt-in/out by category and channel, with quiet hours and digest
+frequency (PA-21).
+
+```go
+schema.Create(ctx, "notification_preferences", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.String("category").Length(64)
+	table.String("channel").Length(32)
+	table.Boolean("enabled").Default(true)
+	table.String("quiet_hours_start").Length(5).Nullable()
+	table.String("quiet_hours_end").Length(5).Nullable()
+	table.String("digest_frequency").Length(16).Default("immediate")
+	table.Timestamps()
+
+	table.Unique("user_id", "category", "channel")
+	table.Check("notification_preferences_digest_check", "digest_frequency IN ('immediate','daily','weekly','off')")
+	table.Check("notification_preferences_quiet_hours_check", "(quiet_hours_start IS NULL AND quiet_hours_end IS NULL) OR (quiet_hours_start IS NOT NULL AND quiet_hours_end IS NOT NULL)")
+})
+```
+
+Implementation note: the current migration creates `notification_preferences`
+with `user_id`, `category`, `channel`, `enabled`, and a unique
+`(user_id, category, channel)`; quiet hours and digest frequency are not yet
+migrated.
+
+### `announcements`
+
+Targeted announcement with priority, audience filters, publish/expiry window,
+pin flag, and recipient count (PA-21, PA-01).
+
+```go
+schema.Create(ctx, "announcements", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.UUID("content_id").Nullable()
+	table.String("title").Length(200)
+	table.Text("body")
+	table.String("priority").Length(16).Default("normal")
+	table.String("audience_type").Length(32).Default("all")
+	table.JSONB("audience_filters").Nullable()
+	table.String("status").Length(32).Default("draft")
+	table.Timestamp("publish_at").Nullable()
+	table.Timestamp("expires_at").Nullable()
+	table.Boolean("pinned").Default(false)
+	table.ForeignID("created_by").References("users").CascadeOnDelete()
+	table.BigInteger("recipient_count").Default(0)
+	table.Timestamps()
+
+	table.Index("status", "publish_at")
+	table.Index("pinned")
+	table.Index("created_by")
+	table.Check("announcements_priority_check", "priority IN ('low','normal','high','urgent')")
+	table.Check("announcements_audience_check", "audience_type IN ('all','members','department','chapter','role','custom')")
+	table.Check("announcements_status_check", "status IN ('draft','scheduled','published','archived')")
+	table.Check("announcements_window_check", "expires_at IS NULL OR publish_at IS NULL OR expires_at > publish_at")
+	table.Check("announcements_recipients_check", "recipient_count >= 0")
+})
+```
+
+`content_id` is a polymorphic pointer to the CMS content that backs the
+announcement; the ERD does not name a target table, so no database FK is
+declared.
+
+Implementation note: the current migration creates `cms_announcements` with
+`title`, `body`, `audience`, `status` (`draft|published`), `published_at`, and
+`created_by`; priority, audience filters, the publish/expiry window, pin flag,
+recipient count, and the `announcements` name are not yet migrated.
+
+### `announcement_audiences`
+
+Explicit audience rows for an announcement (department, chapter, role, or
+group), in addition to `audience_filters` (PA-21).
+
+```go
+schema.Create(ctx, "announcement_audiences", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("announcement_id").References("announcements").CascadeOnDelete()
+	table.String("audience_type").Length(32)
+	table.UUID("reference_id").Nullable()
+	table.Timestamps()
+
+	table.Index("announcement_id")
+	table.Index("audience_type", "reference_id")
+	table.Check("announcement_audiences_type_check", "audience_type IN ('department','chapter','role','group','custom')")
+	table.Check("announcement_audiences_reference_check", "audience_type = 'custom' OR reference_id IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `newsletters`
+
+Newsletter product with sender identity, cadence, and lifecycle (PA-21).
+
+```go
+schema.Create(ctx, "newsletters", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(160).Unique()
+	table.String("from_email").Length(254)
+	table.String("cadence").Length(32).Default("monthly")
+	table.String("status").Length(32).Default("active")
+	table.Timestamps()
+
+	table.Check("newsletters_cadence_check", "cadence IN ('weekly','monthly','quarterly','occasional')")
+	table.Check("newsletters_status_check", "status IN ('active','paused','archived')")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `newsletter_issues`
+
+One prepared or sent issue of a newsletter, with author, approver, send time,
+and recipient count (PA-21).
+
+```go
+schema.Create(ctx, "newsletter_issues", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("newsletter_id").References("newsletters").CascadeOnDelete()
+	table.String("title").Length(200)
+	table.String("subject").Length(255)
+	table.Timestamp("scheduled_for").Nullable()
+	table.String("status").Length(32).Default("draft")
+	table.ForeignID("author_id").References("users").RestrictOnDelete()
+	table.ForeignID("approved_by").Nullable().References("users").NullOnDelete()
+	table.Timestamp("sent_at").Nullable()
+	table.BigInteger("recipient_count").Default(0)
+	table.Timestamps()
+
+	table.Index("newsletter_id", "status")
+	table.Index("author_id")
+	table.Index("approved_by")
+	table.Check("newsletter_issues_status_check", "status IN ('draft','review','scheduled','sent','cancelled')")
+	table.Check("newsletter_issues_recipients_check", "recipient_count >= 0")
+	table.Check("newsletter_issues_sent_check", "status <> 'sent' OR sent_at IS NOT NULL")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `newsletter_issue_items`
+
+Ordered content item inside a newsletter issue (article, event, story, or
+custom block) (PA-21).
+
+```go
+schema.Create(ctx, "newsletter_issue_items", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("issue_id").References("newsletter_issues").CascadeOnDelete()
+	table.String("item_type").Length(32)
+	table.UUID("reference_id").Nullable()
+	table.String("headline").Length(255)
+	table.Integer("position").Default(0)
+	table.Timestamps()
+
+	table.Index("issue_id", "position")
+	table.Check("newsletter_issue_items_type_check", "item_type IN ('article','event','story','custom')")
+	table.Check("newsletter_issue_items_position_check", "position >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `newsletter_subscriptions`
+
+Subscription of a member or an email address to a newsletter, with double
+opt-in token and unsubscribe state (PA-21).
+
+```go
+schema.Create(ctx, "newsletter_subscriptions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("newsletter_id").References("newsletters").CascadeOnDelete()
+	table.ForeignID("user_id").Nullable().References("users").NullOnDelete()
+	table.String("email").Length(254)
+	table.String("confirmation_token_hash").Length(64).Nullable()
+	table.Timestamp("confirmed_at").Nullable()
+	table.Timestamp("unsubscribed_at").Nullable()
+	table.Timestamps()
+
+	table.Unique("newsletter_id", "email")
+	table.Index("user_id")
+	table.Check("newsletter_subscriptions_email_check", "email <> ''")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `email_suppressions`
+
+Addresses that must not receive email, with reason and source; consulted before
+every delivery (PA-21).
+
+```go
+schema.Create(ctx, "email_suppressions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("email").Length(254)
+	table.String("normalised_email").Length(254).Unique()
+	table.String("reason").Length(32)
+	table.String("source").Length(32)
+	table.Timestamp("created_at").UseCurrent()
+
+	table.Check("email_suppressions_reason_check", "reason IN ('hard_bounce','complaint','unsubscribe','manual')")
+	table.Check("email_suppressions_source_check", "source IN ('provider','user','admin','system')")
+})
+```
+
+Implementation note: not yet migrated.
+
+---
+
+## 17. Admin, audit, and platform cross-cutting
+
+This section owns RBAC (roles, permissions, grants, scoped assignments), system
+settings, the transactional outbox, idempotency keys, the tamper-evident audit
+log and its seals, and contact inquiries. Requirement coverage: **PA-22**
+(administration and approvals), **PA-24** (audit trails), **PA-02** (authorized
+access; MFA for privileged roles), supporting **NFR-06** (security) and
+**NFR-14** (privacy). RBAC is role + scope + ownership, deny by default, with
+maker-checker separation; roles and permissions are seeded data, never
+hardcoded checks (`docs/README.md`).
+
+### `roles`
+
+Seeded role with a stable code, display name, and MFA requirement (PA-02,
+PA-22).
+
+```go
+schema.Create(ctx, "roles", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("code").Length(64).Unique()
+	table.String("name").Length(120)
+	table.Text("description").Nullable()
+	table.Boolean("is_system").Default(false)
+	table.Boolean("requires_mfa").Default(false)
+	table.Timestamps()
+
+	table.Check("roles_code_check", "code <> ''")
+})
+```
+
+Implementation note: the current migration creates `roles` with a unique `name`
+(used as the code), `display_name`, `description`, and `is_system`;
+`requires_mfa` is not yet migrated.
+
+### `permissions`
+
+Named permission string, grouped for administration UI (PA-22).
+
+```go
+schema.Create(ctx, "permissions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("code").Length(100).Unique()
+	table.String("group").Length(50)
+	table.Text("description").Nullable()
+	table.Timestamps()
+
+	table.Index("group")
+})
+```
+
+Implementation note: the current migration creates `permissions` with a unique
+`name` (used as the code), `display_name`, and `group`; `description` is not yet
+migrated.
+
+### `role_permissions`
+
+Grant of one permission to one role (PA-22).
+
+```go
+schema.Create(ctx, "role_permissions", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignUUID("role_id").References("roles").CascadeOnDelete()
+	table.ForeignUUID("permission_id").References("permissions").CascadeOnDelete()
+	table.Timestamps()
+
+	table.Unique("role_id", "permission_id")
+	table.Index("permission_id")
+})
+```
+
+Implementation note: the current migration creates a composite-PK
+`role_permissions` pivot with no `id` column.
+
+### `role_assignments`
+
+Scoped grant of a role to a user, with validity window, revocation, and grantor
+(PA-02, PA-22).
+
+```go
+schema.Create(ctx, "role_assignments", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("user_id").References("users").CascadeOnDelete()
+	table.ForeignUUID("role_id").References("roles").CascadeOnDelete()
+	table.String("scope_type").Length(32).Default("global")
+	table.UUID("scope_id").Nullable()
+	table.Timestamp("granted_at").UseCurrent()
+	table.Timestamp("expires_at").Nullable()
+	table.Timestamp("revoked_at").Nullable()
+	table.ForeignID("granted_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Index("user_id", "role_id")
+	table.Index("scope_type", "scope_id")
+	table.Index("granted_by")
+	table.Check("role_assignments_scope_type_check", "scope_type IN ('global','department','chapter')")
+	table.Check("role_assignments_scope_check", "(scope_type = 'global' AND scope_id IS NULL) OR (scope_type <> 'global' AND scope_id IS NOT NULL)")
+	table.Check("role_assignments_window_check", "expires_at IS NULL OR expires_at > granted_at")
+})
+```
+
+A partial unique index `role_assignments_user_role_scope_unique` on
+`(user_id, role_id, scope_type, scope_id)` where `revoked_at IS NULL` (with
+`NULLS NOT DISTINCT`) prevents duplicate live grants.
+
+Implementation note: the current migration models scope as `scope_type`
+(`global|department`) plus a `department_id` FK, and uses `starts_at` rather
+than `granted_at`; chapter scope, the polymorphic `scope_id`, and `revoked_at`
+are not yet migrated (the raw unique index already exists on the migration's
+columns).
+
+### `system_settings`
+
+Key/value platform configuration with a typed value and last editor (PA-22).
+
+```go
+schema.Create(ctx, "system_settings", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("key").Length(160).Unique()
+	table.JSONB("value")
+	table.String("value_type").Length(32).Default("json")
+	table.ForeignID("updated_by").Nullable().References("users").NullOnDelete()
+	table.Timestamps()
+
+	table.Index("updated_by")
+	table.Check("system_settings_value_type_check", "value_type IN ('string','integer','boolean','json')")
+})
+```
+
+Implementation note: the current migration creates `system_settings` with
+`key`, `value`, `updated_by`, and timestamps; `value_type` is not yet migrated.
+
+### `outbox_events`
+
+Transactional outbox record for reliable asynchronous side effects, with dedupe
+key, attempts, and processing state (PA-21, PA-24).
+
+```go
+schema.Create(ctx, "outbox_events", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("event_type").Length(100)
+	table.String("aggregate_type").Length(100)
+	table.UUID("aggregate_id")
+	table.JSONB("payload")
+	table.String("dedupe_key").Length(191).Unique()
+	table.String("status").Length(32).Default("pending")
+	table.Integer("attempts").Default(0)
+	table.Timestamp("available_at")
+	table.Timestamp("processed_at").Nullable()
+	table.Timestamps()
+
+	table.Index("status", "available_at")
+	table.Index("aggregate_type", "aggregate_id")
+	table.Check("outbox_events_status_check", "status IN ('pending','processing','processed','failed')")
+	table.Check("outbox_events_attempts_check", "attempts >= 0")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `idempotency_keys`
+
+Stored idempotency key with request hash and cached response, required for
+payments, verification decisions, ballot submission, and event registration
+(PA-22, `docs/README.md`).
+
+```go
+schema.Create(ctx, "idempotency_keys", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("key").Length(191).Unique()
+	table.String("scope").Length(64)
+	table.String("request_hash").Length(64)
+	table.Integer("response_status").Nullable()
+	table.JSONB("response_body").Nullable()
+	table.Timestamp("expires_at")
+	table.Timestamps()
+
+	table.Index("expires_at")
+	table.Check("idempotency_keys_expiry_check", "expires_at > created_at")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `audit_logs`
+
+Append-only, hash-chained audit record of every privileged action: actor,
+action, auditable target, before/after snapshots, request id, and chain hashes
+(PA-24).
+
+```go
+schema.Create(ctx, "audit_logs", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.ForeignID("actor_id").Nullable().References("users").NullOnDelete()
+	table.String("action").Length(100)
+	table.String("auditable_type").Length(100)
+	table.UUID("auditable_id").Nullable()
+	table.JSONB("before_values").Nullable()
+	table.JSONB("after_values").Nullable()
+	table.String("request_id").Length(64).Nullable()
+	table.String("hash_previous").Length(64).Nullable()
+	table.String("hash_current").Length(64)
+	table.Timestamp("occurred_at").UseCurrent()
+
+	table.Index("auditable_type", "auditable_id")
+	table.Index("actor_id", "occurred_at")
+	table.Index("request_id")
+})
+```
+
+Implementation note: the current migration creates `audit_logs` with
+`actor_id`, `action`, `entity_type`, `entity_id` (string), `before`, `after`,
+`ip_address`, and `created_at`; the hash chain, `request_id`, and `occurred_at`
+are not yet migrated.
+
+### `audit_log_seals`
+
+Periodic seal over a contiguous range of audit rows, recording the first/last
+row, count, and digest for tamper evidence (PA-24).
+
+```go
+schema.Create(ctx, "audit_log_seals", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.Date("seal_date")
+	table.ForeignUUID("first_log_id").References("audit_logs").RestrictOnDelete()
+	table.ForeignUUID("last_log_id").References("audit_logs").RestrictOnDelete()
+	table.BigInteger("record_count")
+	table.String("digest").Length(128)
+	table.Timestamp("created_at").UseCurrent()
+
+	table.Index("seal_date")
+	table.Index("first_log_id")
+	table.Index("last_log_id")
+	table.Check("audit_log_seals_count_check", "record_count > 0")
+	table.Check("audit_log_seals_digest_check", "digest <> ''")
+})
+```
+
+Implementation note: not yet migrated.
+
+### `contact_inquiries`
+
+Public contact-form submission with sender details, message, processing status,
+and source IP (PA-01).
+
+```go
+schema.Create(ctx, "contact_inquiries", func(table *schema.Blueprint) {
+	table.UUID("id").Primary()
+	table.String("name").Length(120)
+	table.String("email").Length(254)
+	table.String("subject").Length(200)
+	table.Text("message")
+	table.String("status").Length(16).Default("new")
+	table.String("ip_address").Length(45).Nullable()
+	table.Timestamps()
+
+	table.Index("status")
+	table.Check("contact_inquiries_status_check", "status IN ('new','read','closed')")
+})
+```
+
+Implementation note: this table exists in migration `000026` but is absent from
+the `erd.md` inventory; it is documented here so the database is fully covered,
+and the ERD should be amended to include it.

@@ -16,6 +16,7 @@ import (
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 	"go.laravel.com/model"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
@@ -130,6 +131,153 @@ func ShowUser(r *web.Request) *web.Response {
 	}
 
 	return web.JSON(map[string]any{"user": user, "roles": assignments})
+}
+
+// AdminUserRequest is the contract payload for inviting or updating an
+// account (openapi adminUserStore/adminUserUpdate). The users table has no
+// phone or status column: suspended and deactivated both disable sign-in
+// through suspended_at, and phone is accepted for contract compatibility.
+type AdminUserRequest struct {
+	Name           string  `json:"name"`
+	Email          string  `json:"email" transform:"lowercase"`
+	Phone          *string `json:"phone"`
+	Status         string  `json:"status"`
+	SendInvitation bool    `json:"send_invitation"`
+}
+
+func (f *AdminUserRequest) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Name, rule.Required, rule.Min(2), rule.Max(120)),
+		rule.Field(&f.Email, rule.Required, rule.Email, rule.Max(254)),
+		rule.Field(&f.Status, rule.In("invited", "active", "suspended", "deactivated")),
+	)
+}
+
+type AdminUserUpdateRequest struct {
+	Name           string  `json:"name"`
+	Email          string  `json:"email" transform:"lowercase"`
+	Phone          *string `json:"phone"`
+	Status         string  `json:"status"`
+	SendInvitation bool    `json:"send_invitation"`
+}
+
+func (f *AdminUserUpdateRequest) Rules() validation.Rules {
+	return validation.For(f,
+		rule.Field(&f.Name, rule.Max(120)),
+		rule.Field(&f.Email, rule.Email, rule.Max(254)),
+		rule.Field(&f.Status, rule.In("invited", "active", "suspended", "deactivated")),
+	)
+}
+
+func StoreUser(r *web.Request) *web.Response {
+	if err := requireSuperAdmin(r); err != nil {
+		return web.Fail(err)
+	}
+
+	form, err := r.Validate[AdminUserRequest]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	count, err := db.Table("users").Where("email", "=", form.Email).Count(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	if count > 0 {
+		return web.Fail(&web.Error{Status: http.StatusConflict, Err: errors.New("An account with this email already exists.")})
+	}
+
+	// An invited account has no chosen password yet; the random secret is
+	// hashed and discarded, so sign-in happens through the invite/reset flow.
+	hashed, err := hash.Make(r, uuid.New().String())
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	user := models.User{Name: form.Name, Email: form.Email, Password: hashed}
+	if form.Status == "suspended" || form.Status == "deactivated" {
+		now := date.Now(r)
+		user.SuspendedAt = &now
+	}
+	if err := model.Create(r, &user); err != nil {
+		return web.Fail(err)
+	}
+
+	audit(r, "user.created", "user", strconv.FormatInt(user.ID, 10), map[string]any{"email": user.Email})
+
+	return web.Created(user)
+}
+
+func UpdateUser(r *web.Request) *web.Response {
+	if err := requireAdmin(r); err != nil {
+		return web.Fail(err)
+	}
+
+	user, err := model.FromRoute[models.User](r, "user")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	form, err := r.Validate[AdminUserUpdateRequest]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if form.Status == "suspended" && user.ID == models.CurrentUser(r.Context()).ID {
+		return web.Fail(&web.Error{Status: http.StatusUnprocessableEntity, Err: errors.New("You cannot suspend your own account.")})
+	}
+	if form.Email != "" && form.Email != user.Email {
+		taken, err := model.Query[models.User]().
+			Where("email", "=", form.Email).
+			Where("id", "!=", user.ID).
+			Exists(r)
+		if err != nil {
+			return web.Fail(err)
+		}
+		if taken {
+			return web.Fail(&web.Error{Status: http.StatusConflict, Err: errors.New("An account with this email already exists.")})
+		}
+		user.Email = form.Email
+	}
+	if form.Name != "" {
+		user.Name = form.Name
+	}
+	switch form.Status {
+	case "suspended", "deactivated":
+		now := date.Now(r)
+		user.SuspendedAt = &now
+	case "active":
+		user.SuspendedAt = nil
+	}
+	if err := model.Save(r, &user); err != nil {
+		return web.Fail(err)
+	}
+
+	audit(r, "user.updated", "user", strconv.FormatInt(user.ID, 10), map[string]any{"email": user.Email})
+
+	return web.JSON(user)
+}
+
+func UserRoles(r *web.Request) *web.Response {
+	if err := requireAdmin(r); err != nil {
+		return web.Fail(err)
+	}
+
+	user, err := model.FromRoute[models.User](r, "user")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	assignments, err := model.Query[models.RoleAssignment]().
+		Where("user_id", "=", user.ID).
+		With("role").
+		OrderBy("created_at").
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(assignments)
 }
 
 type RoleAssignmentRequest struct {

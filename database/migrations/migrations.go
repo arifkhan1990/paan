@@ -26,5 +26,10 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000027_create_account_lifecycle_tables", Run: createAccountLifecycleTables},
 	{Name: "0001_01_01_000028_remove_legacy_gallery_svg", Run: removeLegacyGallerySVG},
 	{Name: "0001_01_01_000029_alter_users_add_mfa_last_used_step", Run: createMfaReplayGuard},
+	{Name: "0001_01_01_000030_create_idempotency_keys_table", Run: createIdempotencyKeysTable},
+	{Name: "0001_01_01_000031_create_outbox_tables", Run: createOutboxTables},
+	{Name: "0001_01_01_000032_create_finance_reconciliation_tables", Run: createFinanceReconciliationTables},
+	{Name: "0001_01_01_000033_create_giving_tables", Run: createGivingTables},
+	{Name: "0001_01_01_000034_create_cms_menus_table", Run: createCMSMenusTable},
 	{Name: "0001_01_01_000035_remove_seed_gallery_jpegs", Run: removeSeedGalleryJPEGs},
 }

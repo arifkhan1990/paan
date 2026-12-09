@@ -92,3 +92,28 @@ type FinanceExpense struct {
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
+
+type FinanceReconciliation struct {
+	ID               uuid.UUID  `json:"id"`
+	BankAccountID    uuid.UUID  `json:"bank_account_id"`
+	PeriodStart      time.Time  `json:"period_start"`
+	PeriodEnd        time.Time  `json:"period_end"`
+	Status           string     `json:"status" db:",default"`
+	StatementBalance string     `json:"statement_balance"`
+	LedgerBalance    string     `json:"ledger_balance"`
+	UnmatchedCount   int64      `json:"unmatched_count" db:",default"`
+	ClosedBy         *int64     `json:"closed_by"`
+	ClosedAt         *time.Time `json:"closed_at"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
+type FinanceReconciliationMatch struct {
+	ID                     uuid.UUID `json:"id"`
+	ReconciliationID       uuid.UUID `json:"reconciliation_id"`
+	StatementLineReference string    `json:"statement_line_reference"`
+	LedgerEntryID          uuid.UUID `json:"ledger_entry_id"`
+	Note                   *string   `json:"note"`
+	MatchedBy              int64     `json:"matched_by"`
+	CreatedAt              time.Time `json:"created_at"`
+}

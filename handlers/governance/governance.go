@@ -104,6 +104,26 @@ func (f *MemberRequest) Rules() validation.Rules {
 	)
 }
 
+// CommitteeMembers is the public roster required by the API contract
+// (openapi committeeMemberIndex). Private member data is not part of it.
+func CommitteeMembers(r *web.Request) *web.Response {
+	committee, err := model.FromRoute[models.Committee](r, "committee")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	members, err := model.Query[models.CommitteeMember]().
+		Where("committee_id", "=", committee.ID).
+		With("user").
+		OrderBy("position").
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(members)
+}
+
 func StoreCommitteeMember(r *web.Request) *web.Response {
 	if err := requireGovernance(r); err != nil {
 		return web.Fail(err)

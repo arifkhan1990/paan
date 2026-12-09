@@ -159,14 +159,14 @@ func TestEventCapacityAndCheckIn(t *testing.T) {
 		t.Fatalf("create event: %v", err)
 	}
 
-	firstResponse := client.ActingAs(&first).PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).
+	firstResponse := client.ActingAs(&first).WithHeader("Idempotency-Key", "capacity-first").PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).
 		AssertCreated()
 	firstRegistration := firstResponse.JSON[map[string]any]()
 	if firstRegistration["status"] != "confirmed" {
 		t.Errorf("first registration status = %v, want confirmed", firstRegistration["status"])
 	}
 
-	secondResponse := client.ActingAs(&second).PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).
+	secondResponse := client.ActingAs(&second).WithHeader("Idempotency-Key", "capacity-second").PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).
 		AssertCreated()
 	secondRegistration := secondResponse.JSON[map[string]any]()
 	if secondRegistration["status"] != "waitlisted" {
@@ -204,11 +204,11 @@ func TestCancellingRegistrationPromotesWaitlist(t *testing.T) {
 		t.Fatalf("create event: %v", err)
 	}
 
-	firstResponse := client.ActingAs(&first).PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).AssertCreated()
+	firstResponse := client.ActingAs(&first).WithHeader("Idempotency-Key", "capacity-first").PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).AssertCreated()
 	firstRegistration := firstResponse.JSON[map[string]any]()
 	registrationID, _ := firstRegistration["id"].(string)
 
-	secondResponse := client.ActingAs(&second).PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).AssertCreated()
+	secondResponse := client.ActingAs(&second).WithHeader("Idempotency-Key", "capacity-second").PostJSON("/api/v1/events/"+event.ID.String()+"/registrations", map[string]any{}).AssertCreated()
 	secondRegistration := secondResponse.JSON[map[string]any]()
 	if secondRegistration["status"] != "waitlisted" {
 		t.Fatalf("second registration status = %v, want waitlisted", secondRegistration["status"])

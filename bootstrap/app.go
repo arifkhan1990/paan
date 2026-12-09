@@ -19,6 +19,7 @@ import (
 	"app/resources"
 	"app/routes"
 	"app/services"
+	"app/support"
 )
 
 func Options() laravel.Options {
@@ -39,6 +40,10 @@ func Options() laravel.Options {
 			})
 		},
 		Views: resources.Views,
+
+		// PAAN's ErrorEnvelope is rendered once for every JSON error path,
+		// including framework middleware and validation failures.
+		Errors: web.Errors{Render: support.RenderError},
 
 		Drivers:    []db.Driver{postgres.Driver},
 		Migrations: migrations.All,

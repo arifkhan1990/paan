@@ -10,7 +10,10 @@ import (
 
 func registerAdmin(route *routing.Router) {
 	route.Get("/admin/users", admin.Users)
+	route.Post("/admin/users", admin.StoreUser)
 	route.Get("/admin/users/{user}", admin.ShowUser)
+	route.Patch("/admin/users/{user}", admin.UpdateUser)
+	route.Get("/admin/users/{user}/roles", admin.UserRoles)
 	route.Post("/admin/users/{user}/roles", admin.StoreUserRole)
 	route.Post("/admin/users/{user}/suspend", admin.SuspendUser)
 	route.Post("/admin/users/{user}/reinstate", admin.ReinstateUser)
@@ -18,7 +21,7 @@ func registerAdmin(route *routing.Router) {
 	route.Get("/admin/roles", admin.Roles)
 	route.Post("/admin/roles", admin.StoreRole)
 	route.Get("/admin/roles/{role}", admin.ShowRole)
-	route.Put("/admin/roles/{role}", admin.UpdateRole)
+	route.Patch("/admin/roles/{role}", admin.UpdateRole)
 	route.Get("/admin/permissions", admin.Permissions)
 
 	route.Get("/admin/settings", admin.Settings)

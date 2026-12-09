@@ -148,6 +148,29 @@ func Donations(r *web.Request) *web.Response {
 	return web.JSON(donations)
 }
 
+func ShowDonation(r *web.Request) *web.Response {
+	donation, err := model.FromRoute[models.Donation](r, "donation")
+	if err != nil {
+		return web.Fail(err)
+	}
+	user := models.CurrentUser(r.Context())
+	// Allow owner; also allow finance roles (donation.view)
+	if donation.DonorID == nil || user == nil || (donation.DonorID != nil && *donation.DonorID != user.ID) {
+		if requireFinanceRole(r) != nil {
+			return web.Fail(&web.Error{Status: http.StatusNotFound, Err: errors.New("Donation not found.")})
+		}
+	}
+	// load campaign if desired
+	loaded, err := model.Query[models.Donation]().
+		Where("id", "=", donation.ID).
+		With("campaign").
+		First(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	return web.JSON(loaded)
+}
+
 func StoreDonation(r *web.Request) *web.Response {
 	form, err := r.Validate[DonationRequest]()
 	if err != nil {

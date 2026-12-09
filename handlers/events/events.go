@@ -255,6 +255,25 @@ func StoreTicket(r *web.Request) *web.Response {
 	return web.Created(ticket)
 }
 
+// TicketTypes lists an event's ticket types with price and quantity
+// (openapi eventTicketTypeIndex; a public read like eventShow).
+func TicketTypes(r *web.Request) *web.Response {
+	event, err := model.FromRoute[models.Event](r, "event")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	tickets, err := model.Query[models.EventTicketType]().
+		Where("event_id", "=", event.ID).
+		OrderBy("created_at").
+		Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(tickets)
+}
+
 type RegistrationRequest struct {
 	TicketTypeID string `json:"ticket_type_id"`
 }
@@ -277,13 +296,18 @@ func Registrations(r *web.Request) *web.Response {
 	return web.JSON(registrations)
 }
 
+// StoreRegistration is the API entry point. Event capacity is irreversible
+// for the member, so the contract requires an Idempotency-Key
+// (openapi eventRegistrationStore; api-conventions.md §4).
 func StoreRegistration(r *web.Request) *web.Response {
-	event, err := model.FromRoute[models.Event](r, "event")
-	if err != nil {
-		return web.Fail(err)
-	}
+	return support.Idempotent(r, func() *web.Response {
+		event, err := model.FromRoute[models.Event](r, "event")
+		if err != nil {
+			return web.Fail(err)
+		}
 
-	return Register(r, &event)
+		return Register(r, &event)
+	})
 }
 
 // Register records the current member on an open event. The API and the public

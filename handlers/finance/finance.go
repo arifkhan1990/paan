@@ -164,6 +164,45 @@ func StoreFund(r *web.Request) *web.Response {
 	return web.Created(fund)
 }
 
+func ShowFund(r *web.Request) *web.Response {
+	if err := requireFinanceRead(r); err != nil {
+		return web.Fail(err)
+	}
+
+	fund, err := model.FromRoute[models.FinanceFund](r, "fund")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(fund)
+}
+
+func UpdateFund(r *web.Request) *web.Response {
+	if err := requireFinance(r, "treasurer", "finance_approver", "super_administrator"); err != nil {
+		return web.Fail(err)
+	}
+
+	fund, err := model.FromRoute[models.FinanceFund](r, "fund")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	form, err := r.Validate[FundRequest]()
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	fund.Code = form.Code
+	fund.Name = form.Name
+	fund.Purpose = optional(form.Purpose)
+	fund.IsRestricted = form.IsRestricted
+	if err := model.Save(r, &fund); err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(fund)
+}
+
 type JournalLineRequest struct {
 	AccountID string          `json:"account_id"`
 	FundID    string          `json:"fund_id"`
@@ -198,6 +237,24 @@ func Journals(r *web.Request) *web.Response {
 	}
 
 	return web.JSON(journals)
+}
+
+func ShowJournal(r *web.Request) *web.Response {
+	if err := requireFinanceRead(r); err != nil {
+		return web.Fail(err)
+	}
+
+	journal, err := model.FromRoute[models.FinanceJournal](r, "journal")
+	if err != nil {
+		return web.Fail(err)
+	}
+	lines, err := model.Query[models.JournalLine]().Where("journal_id", "=", journal.ID.String()).Get(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+	journal.Lines = lines
+
+	return web.JSON(journal)
 }
 
 func StoreJournal(r *web.Request) *web.Response {
@@ -470,6 +527,19 @@ func Expenses(r *web.Request) *web.Response {
 	}
 
 	return web.JSON(expenses)
+}
+
+func ShowExpense(r *web.Request) *web.Response {
+	if err := requireFinanceRead(r); err != nil {
+		return web.Fail(err)
+	}
+
+	expense, err := model.FromRoute[models.FinanceExpense](r, "expense")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(expense)
 }
 
 func StoreExpense(r *web.Request) *web.Response {

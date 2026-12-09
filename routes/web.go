@@ -10,6 +10,7 @@ import (
 	"go.laravel.com/web"
 
 	"app/handlers/auth"
+	"app/handlers/governance"
 	"app/handlers/pages"
 	"app/handlers/passwords"
 	"app/handlers/verification"
@@ -115,7 +116,6 @@ func Web(route *routing.Router, cfg *config.Config) {
 		registerPrograms(route)
 		registerFinance(route)
 		registerGovernance(route)
-		registerCMS(route)
 		registerRecognition(route)
 		registerNotifications(route)
 		registerAdmin(route)
@@ -124,6 +124,14 @@ func Web(route *routing.Router, cfg *config.Config) {
 	})
 
 	registerPublic(route)
+	registerGiving(route)
+
+	// Public CMS reads live outside the session guard (openapi security: []);
+	// registerCMS adds Authenticate + Audited to the staff-only surface.
+	route.Prefix("/api/v1").Group(registerCMS)
+
+	// Public committee roster (openapi committeeMemberIndex, security: []).
+	route.Get("/api/v1/governance/committees/{committee}/members", governance.CommitteeMembers)
 
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)

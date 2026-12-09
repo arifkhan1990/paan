@@ -1,12 +1,14 @@
 package routes
 
 import (
+	laravelauth "go.laravel.com/auth"
 	"go.laravel.com/routing"
 
 	"app/handlers/cms"
 	"app/handlers/governance"
 	"app/handlers/notifications"
 	"app/handlers/recognition"
+	appMiddleware "app/middleware"
 )
 
 func registerGovernance(route *routing.Router) {
@@ -38,28 +40,39 @@ func registerGovernance(route *routing.Router) {
 }
 
 func registerCMS(route *routing.Router) {
-	route.Get("/cms/pages", cms.Pages)
-	route.Post("/cms/pages", cms.StorePage)
-	route.Get("/cms/pages/{page}", cms.ShowPage)
-	route.Put("/cms/pages/{page}", cms.UpdatePage)
-	route.Post("/cms/pages/{page}/publish", cms.PublishPage)
-
+	// Public reads (openapi security: []): guests get published articles,
+	// the homepage layout, and only the menu items marked public; the
+	// handlers filter by caller.
 	route.Get("/cms/articles", cms.Articles)
-	route.Post("/cms/articles", cms.StoreArticle)
 	route.Get("/cms/articles/{article}", cms.ShowArticle)
-	route.Post("/cms/articles/{article}/publish", cms.PublishArticle)
-
-	route.Get("/cms/media", cms.Media)
-	route.Post("/cms/media", cms.StoreMedia)
-	route.Delete("/cms/media/{media}", cms.DestroyMedia)
-
-	route.Get("/cms/announcements", cms.Announcements)
-	route.Post("/cms/announcements", cms.StoreAnnouncement)
-	route.Post("/cms/announcements/{announcement}/publish", cms.PublishAnnouncement)
-
 	route.Get("/cms/menus", cms.Menus)
-	route.Post("/cms/menus", cms.StoreMenuItem)
 	route.Get("/cms/homepage", cms.Homepage)
+
+	route.Middleware(laravelauth.Authenticate{}, appMiddleware.Audited{}).Group(func(route *routing.Router) {
+		route.Get("/cms/pages", cms.Pages)
+		route.Post("/cms/pages", cms.StorePage)
+		route.Get("/cms/pages/{page}", cms.ShowPage)
+		route.Patch("/cms/pages/{page}", cms.UpdatePage)
+		route.Delete("/cms/pages/{page}", cms.DestroyPage)
+		route.Post("/cms/pages/{page}/publish", cms.PublishPage)
+
+		route.Post("/cms/articles", cms.StoreArticle)
+		route.Patch("/cms/articles/{article}", cms.UpdateArticle)
+		route.Post("/cms/articles/{article}/publish", cms.PublishArticle)
+
+		route.Get("/cms/media", cms.Media)
+		route.Post("/cms/media", cms.StoreMedia)
+		route.Delete("/cms/media/{media}", cms.DestroyMedia)
+
+		route.Get("/cms/announcements", cms.Announcements)
+		route.Post("/cms/announcements", cms.StoreAnnouncement)
+		route.Post("/cms/announcements/{announcement}/publish", cms.PublishAnnouncement)
+
+		route.Put("/cms/menus", cms.UpdateMenus)
+		route.Put("/cms/homepage", cms.UpdateHomepage)
+		route.Get("/cms/seo", cms.SeoShow)
+		route.Put("/cms/seo", cms.SeoUpdate)
+	})
 }
 
 func registerRecognition(route *routing.Router) {

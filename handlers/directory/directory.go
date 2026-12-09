@@ -15,6 +15,7 @@ import (
 	"go.laravel.com/web"
 
 	"app/models"
+	"app/support/visibility"
 )
 
 type Filters struct {
@@ -276,32 +277,8 @@ func canView(_ *web.Request, profile *models.AlumniProfile, user *models.User) b
 
 // Projection is the allow-listed directory payload. It never includes the
 // member's account row, so contact data such as email cannot leak through a
-// directory listing (PA-06-002, PA-07-002).
+// directory listing (PA-06-002, PA-07-002). All personal data goes through the
+// shared visibility projection (ADR-008).
 func Projection(profile *models.AlumniProfile, user *models.User) map[string]any {
-	payload := map[string]any{
-		"id":                   profile.ID,
-		"headline":             profile.Headline,
-		"bio":                  profile.Bio,
-		"photo_path":           profile.PhotoPath,
-		"country":              profile.Country,
-		"city":                 profile.City,
-		"industry":             profile.Industry,
-		"current_company":      profile.CurrentCompany,
-		"job_title":            profile.JobTitle,
-		"expertise":            profile.Expertise,
-		"is_directory_visible": profile.IsDirectoryVisible,
-		"featured":             profile.Featured,
-		"employments":          profile.Employments,
-		"educations":           profile.Educations,
-		"skills":               profile.Skills,
-		"links":                profile.Links,
-	}
-	if profile.User != nil {
-		payload["name"] = profile.User.Name
-	}
-	if user != nil && profile.UserID == user.ID {
-		payload["own"] = true
-	}
-
-	return payload
+	return visibility.Apply(visibility.ViewerFor(user, profile), profile, nil)
 }

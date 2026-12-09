@@ -26,4 +26,5 @@ var All = []db.Migration{
 	{Name: "0001_01_01_000027_create_account_lifecycle_tables", Run: createAccountLifecycleTables},
 	{Name: "0001_01_01_000028_remove_legacy_gallery_svg", Run: removeLegacyGallerySVG},
 	{Name: "0001_01_01_000029_alter_users_add_mfa_last_used_step", Run: createMfaReplayGuard},
+	{Name: "0001_01_01_000035_remove_seed_gallery_jpegs", Run: removeSeedGalleryJPEGs},
 }

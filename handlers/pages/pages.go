@@ -159,9 +159,9 @@ func renderMfaChallenge(r *web.Request, email string, userID int64, enrollment b
 	}
 
 	return inertia.Render("Auth/Login", inertia.Props{
-		"challengeToken":    token,
+		"challengeToken":     token,
 		"enrollmentRequired": enrollment,
-		"email":             email,
+		"email":              email,
 	})
 }
 

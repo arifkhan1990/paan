@@ -58,12 +58,15 @@ func content(ctx context.Context) error {
 		}
 	}
 
-	// Early seeds shipped SVG placeholders for these images. Remove them so a
-	// re-seed replaces the artwork instead of leaving broken gallery entries.
-	if _, err := model.Query[models.CMSMedia]().
-		WhereLike("path", "/media/seed/%.svg", false).
-		Delete(ctx); err != nil {
-		return err
+	// Early seeds shipped placeholder artwork for these images. Remove any
+	// remaining placeholder rows so a re-seed replaces them instead of leaving
+	// broken gallery entries behind.
+	for _, pattern := range []string{"/media/seed/%.svg", "/media/seed/%.jpg"} {
+		if _, err := model.Query[models.CMSMedia]().
+			WhereLike("path", pattern, false).
+			Delete(ctx); err != nil {
+			return err
+		}
 	}
 
 	for _, image := range gallery {
@@ -190,8 +193,10 @@ Alumni can volunteer as mentors, speak at a career clinic, lead a chapter, serve
 If you graduated from the CSE or CSIT department and have not yet verified your account, start with registration. If you are already a member, sign in to the portal to find your chapter and the next event near you.`
 
 var gallery = []struct{ name, path, mime string }{
-	{"Reunion handshake · campus gates", "/media/seed/annual-reunion.jpg", "image/jpeg"},
-	{"Alumni band reunion · rehearsal", "/media/seed/dhaka-career-clinic.jpg", "image/jpeg"},
-	{"Batch reunion · campus green", "/media/seed/mentorship-evening.jpg", "image/jpeg"},
-	{"Homecoming class photo", "/media/seed/campus-memories.jpg", "image/jpeg"},
+	{"Annual general meeting · Dhaka chapter", "/media/gallery/alumni-chapter-agm-dhaka-2026.jpg", "image/jpeg"},
+	{"Iftar reunion · Sylhet chapter", "/media/gallery/chapter-iftar-reunion-sylhet-2026.jpg", "image/jpeg"},
+	{"Convocation ceremony · Class of 2026", "/media/gallery/convocation-ceremony-2026.jpg", "image/jpeg"},
+	{"Graduation day on campus", "/media/gallery/graduation-day-campus-2026.jpg", "image/jpeg"},
+	{"Career clinic keynote · Dhaka", "/media/gallery/career-clinic-keynote-dhaka-2026.jpg", "image/jpeg"},
+	{"Alumni reunion group photo", "/media/gallery/alumni-reunion-group-photo-2026.jpg", "image/jpeg"},
 }
